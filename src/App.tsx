@@ -1,17 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import type { Workspace } from '@/lib/api';
 import {
-  Moon,
-  Sun,
-  LogIn,
-  LogOut,
-  X,
-  SquarePen,
   AppWindow,
+  Columns2,
+  FileText,
   Inbox,
+  Bell,
   KeyRound,
   LayoutGrid,
-  Pencil,
+  LogOut,
+  Moon,
   PanelLeft,
+  Pencil,
+  Radio,
+  Settings,
+  SquarePen,
+  Sun,
+  X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
@@ -21,29 +26,52 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { AgentMark } from '@/components/AgentMark';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { LoginScreen } from '@/components/LoginScreen';
 import { UpdateBanner } from '@/components/UpdateBanner';
+import { ConnectDialog } from '@/components/ConnectDialog';
+import { ShareDialog, ShareLinkPrompt } from '@/components/ShareDialog';
+import { ThreadResults, ThreadSearchField, ThreadsNotice } from '@/components/ThreadSearch';
+import { manageNotifications, watchForNotifications } from '@/lib/notify';
+import { NotifyPrompt, NotifyWatch } from '@/components/NotifyPrompt';
 import { DragLayer, SplitView, startPaneDrag, startThreadDrag, useContentTitle } from '@/components/SplitView';
-import { AppsPanel, useAppsAttention, useAppsScreen } from '@/components/AppsPanel';
-import { InboxView } from '@/components/InboxView';
+import { useAppsAttention, useAppsScreen } from '@/components/AppsPanel';
+import { ViewBoundary } from '@/components/ErrorBoundary';
+import { EventsPage, InboxList, InboxView, LIST_AND_PANE, useInbox, useListWidth } from '@/components/InboxView';
+import { focusNewTask } from '@/components/NewTask';
+import { closeOnScreen } from '@/lib/sidePanel';
 import { AppView } from '@/components/AppView';
 import { EntityIcon } from '@/components/EntityIcon';
 import { usePinnedApps } from '@/lib/pinnedApps';
+import { FilesView } from '@/components/FilesView';
+import { CatalogView } from '@/components/CatalogView';
+import type { CatalogItem } from '@/data';
 import { SecretsView } from '@/components/SecretsView';
-import { localInbox } from '@/lib/inbox';
+import { StatusIndicator } from '@/components/ui/status-indicator';
+import { Button } from '@/components/ui/button';
+import { WorkspaceAvatar } from '@/components/WorkspaceAvatar';
+import { watchShareLinks, watchShares } from '@/lib/shares';
+import { useKnownWorkspaces } from '@/lib/allAgents';
+import { useEvents } from '@/lib/events';
+import { pageOf, useEventStream } from '@/lib/eventStream';
+import type { InboxSelection } from '@/lib/inbox';
 import { PluginFrame } from '@/components/PluginFrame';
 import { usePlugins } from '@/lib/plugins';
 import { useLocalMcp } from '@/lib/localMcp';
 import { useDragDropTarget } from '@/components/DropZone';
 import { PluginEntry, SectionHeader, SectionOrder, SidebarDragLayer, SidebarSection } from '@/components/SidebarSections';
 import { fillOrder, isCollapsed, isPluginSection, pluginSection, useSidebarLayout } from '@/lib/sidebarLayout';
-import { RunnerBadge, RUNNER_LABEL } from '@/assets/icons';
-import { leaves, threadIds, usePanes, type Node } from '@/lib/panes';
+import { agentLabel } from '@/assets/icons';
+import { ROW_ACTION, ROW_RING, RowLink } from '@/components/RowLink';
+import { HistoryButtons, bracket } from '@/components/HistoryButtons';
+import { goTo, isEvents, justPlaced, navigate, stayAt, type ViewMode, useHistory, watchPlaces } from '@/lib/history';
+import { watchLogos } from '@/lib/logos';
+import { leaves, MAX_PANES, threadIds, usePanes } from '@/lib/panes';
 import { defaultGroupName, useGroups } from '@/lib/groups';
 import { useAppStore } from '@/store';
-import type { Workspace as WorkspaceInfo } from '@/lib/api';
+import { useLimitsRefresh } from '@/components/RunnerLimits';
 
 export default function App() {
   const theme = useAppStore((s) => s.settings.theme);
@@ -52,26 +80,29 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+  useEffect(watchShareLinks, []);
 
   return (
     <div className={cn('h-full', theme === 'dark' && 'dark')}>
-      {authStatus === 'authenticated' ? <Workspace /> : <LoginScreen />}
+      {authStatus === 'authenticated' ? (
+        <>
+          <Workspace />
+          <NotifyWatch />
+          <NotifyPrompt />
+        </>
+      ) : (
+        <LoginScreen />
+      )}
       <UpdateBanner />
+      <ConnectDialog />
+      <ShareDialog />
+      <ShareLinkPrompt />
     </div>
   );
 }
 
 /* ── View: threads (one, or up to four split), a panel, or a plugin's own page ───── */
 
-/** 'plugin-page' / 'app-page': one app full-width (a plugin's page, an MCP app); not persisted. */
-type ViewMode = 'threads' | 'inbox' | 'apps' | 'secrets' | 'plugin-page' | 'app-page';
-const VIEW_KEY = 'aa.view';
-// Plugins were their own view before they became apps.
-try {
-  if (localStorage.getItem(VIEW_KEY) === 'plugins') localStorage.setItem(VIEW_KEY, 'apps');
-} catch {
-  /* best-effort */
-}
 /** the left column (workspace rail + sidebar): 'open' or 'closed' (⌘B) */
 const NAV_KEY = 'aa.sidebar';
 const SIDEBAR_WIDTH = 260;
@@ -101,13 +132,34 @@ function usePersisted<T>(key: string, valid: readonly T[], fallback: T): [T, (v:
   return [value, set];
 }
 
+/** The window is narrower than this. */
+function useNarrow(width: number): boolean {
+  const query = `(max-width: ${width - 0.02}px)`;
+  return useSyncExternalStore(
+    (changed) => {
+      const m = window.matchMedia(query);
+      m.addEventListener('change', changed);
+      return () => m.removeEventListener('change', changed);
+    },
+    () => window.matchMedia(query).matches,
+  );
+}
+
 function Workspace() {
   const sessions = useAppStore((s) => s.sessions);
   const selected = useAppStore((s) => s.sessions.find((x) => x.id === s.selectedId) ?? null);
   const connected = useAppStore((s) => s.connection === 'connected');
-  const select = useAppStore((s) => s.select);
   const newSession = useAppStore((s) => s.newSession);
-  const [view, setView] = usePersisted<ViewMode>(VIEW_KEY, ['threads', 'inbox', 'apps', 'secrets'], 'threads');
+  const view = useHistory((s) => s.view);
+  const returning = useHistory((s) => s.returning);
+  /** The user picks a view; the one already open stays as it is. */
+  const openView = (v: ViewMode) => {
+    if (useHistory.getState().view !== v) goTo(v);
+  };
+  useEffect(watchPlaces, []);
+  useEffect(watchLogos, []);
+  const secretsOpened = useRef(false);
+  if (view === 'secrets') secretsOpened.current = true;
   const tree = usePanes((s) => s.tree);
   const maximized = usePanes((s) => s.maximized);
   const paneList = leaves(tree);
@@ -116,16 +168,38 @@ function Workspace() {
   const sole = tree.kind === 'leaf' ? tree : maximized ? paneList.find((l) => l.key === maximized) : undefined;
   const soleTitle = useContentTitle(sole?.content ?? null);
   const groupOpen = useGroups((s) => !!s.activeId);
-  const overId = useDragDropTarget(selected?.id ?? null);
+  const overId = useDragDropTarget(view === 'threads' ? (selected?.id ?? null) : null);
   const [nav, setNav] = usePersisted<'open' | 'closed'>(NAV_KEY, ['open', 'closed'], 'open');
   const navOpen = nav === 'open';
   const toggleNav = () => setNav(navOpen ? 'closed' : 'open');
-  const railShown = useAppStore((s) => s.workspaces.length > 1);
+  const railShown = useKnownWorkspaces().length > 1;
+  const railWidth = railShown ? RAIL_WIDTH : 0;
+  // The inbox is above the workspaces: its list takes the sidebar's place. A narrow window has room for
+  // the list or for what is open in it.
+  const inInbox = view === 'inbox';
+  // So are the events, whose table takes all there is beside the rail.
+  const overAll = view === 'events' && railShown;
+  const listWidth = useListWidth((s) => s.width);
+  const inboxOpen = useHistory((s) => s.view === 'inbox' && !!s.inside.inbox);
+  const narrow = useNarrow(LIST_AND_PANE + railWidth) && inInbox;
+  const listAlone = narrow && !inboxOpen;
+  const listAway = narrow && inboxOpen;
+  /** A new task for any agent, beside the inbox; in the events, for the ones chosen there. */
+  const command = () => {
+    const { ticked } = pageOf(useEventStream.getState(), view === 'workspace-events' ? (workspaceId ?? '') : '');
+    const at = useHistory.getState().inside[view] as InboxSelection | null | undefined;
+    if (isEvents(view) && (ticked.length || at?.kind === 'event')) {
+      if (!at) goTo(view, { kind: 'new', of: '' } satisfies InboxSelection);
+    } else if (view !== 'inbox' || at || listAlone) {
+      if (at?.kind !== 'new') goTo('inbox', { kind: 'new', of: '' } satisfies InboxSelection);
+    }
+    focusNewTask();
+  };
 
   // Whatever gets selected (sidebar click, new thread, inbox, plugin) lands in
   // the focused pane, or focuses the pane already showing it.
   useEffect(() => {
-    if (selected) usePanes.getState().show(selected.id);
+    if (selected && !justPlaced(selected.id)) usePanes.getState().show(selected.id);
   }, [selected?.id]);
 
   // Threads just deleted (and another workspace's) leave their panes. Only
@@ -144,14 +218,25 @@ function Workspace() {
   // The focused pane always shows a thread. Read live: closing a deleted
   // thread's pane (above) may already have selected its neighbour.
   useEffect(() => {
-    if (view === 'threads' && !useAppStore.getState().selectedId) void newSession(otherPaneIds());
-  }, [view, selected, newSession]);
+    if (view === 'threads' && !useHistory.getState().returning && !useAppStore.getState().selectedId) void newSession(otherPaneIds(), true);
+  }, [view, selected, newSession, returning]);
 
-  const openThread = (id: string) => {
-    select(id);
+  /** Every way into a thread, also one of another workspace: it opens there. */
+  const goToThread = useAppStore((s) => s.openThread);
+  const showThread = async (id: string) => {
+    if (!(await goToThread(id))) return;
     usePanes.getState().show(id);
-    setView('threads');
+    stayAt('threads');
   };
+  const openThread = (id: string) => navigate(() => showThread(id));
+
+  /** Going to a workspace; from the inbox, which is above them all, it shows its threads. */
+  const enterWorkspace = useAppStore((s) => s.enterWorkspace);
+  const openWorkspace = (id: string) =>
+    navigate(() => {
+      if (inInbox || view === 'events') stayAt('threads');
+      return enterWorkspace(id);
+    });
 
   // Seeing a thread's latest messages takes it out of the inbox.
   const markRead = useAppStore((s) => s.markRead);
@@ -159,31 +244,47 @@ function Workspace() {
     if (view === 'threads' && selected) markRead(selected.id);
   }, [view, selected?.id, selected?.messages.length, markRead]);
 
-  // Cloud tasks change without us: poll the AgentArea inbox while connected.
+  // Cloud tasks and events change without us: poll every workspace's while connected.
+  // The ids as text: the list itself is a new array each time it is read.
+  const workspaceIds = useAppStore((s) => s.workspaces.map((w) => w.id).join(' '));
   const loadInbox = useAppStore((s) => s.loadInbox);
+  const workspaceId = useAppStore((s) => s.workspaceId);
   useEffect(() => {
     if (!connected) return;
-    void loadInbox();
-    const t = setInterval(() => void loadInbox(), 30_000);
+    const load = () => {
+      void loadInbox();
+      for (const id of workspaceIds ? workspaceIds.split(' ') : []) void useEvents.getState().refresh(id);
+    };
+    load();
+    const t = setInterval(load, 30_000);
     return () => clearInterval(t);
-  }, [connected, loadInbox]);
+  }, [connected, workspaceId, workspaceIds, loadInbox]);
+  useEffect(() => (connected && workspaceIds ? watchShares() : undefined), [connected, workspaceIds]);
 
-  // An app opened from the sidebar or the Apps screen: show it full-width.
+  // Workspaces and tasks also appear elsewhere (web, triggers): look again when
+  // the window comes back to the front and once a minute, like Slack.
+  const refresh = useAppStore((s) => s.refresh);
+  useLimitsRefresh();
+  useEffect(watchForNotifications, []);
+  useEffect(() => {
+    if (!connected) return;
+    const onFocus = () => void refresh();
+    window.addEventListener('focus', onFocus);
+    const t = setInterval(() => void refresh(), 60_000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      clearInterval(t);
+    };
+  }, [connected, refresh]);
+
+
+  // Opening an app or a plugin shows its page (`watchPlaces`).
   const openedApp = usePinnedApps((s) => s.opened);
   const pinnedApps = usePinnedApps((s) => s.pinned);
   const shownApp = openedApp ? (pinnedApps.find((a) => a.key === openedApp.key) ?? openedApp.app) : undefined;
-  useEffect(() => {
-    if (openedApp) setView('app-page');
-  }, [openedApp]);
-
-  // A plugin opened (sidebar entry, Apps screen, or its own ui.open): show
-  // just its page, not the Apps screen.
   const pluginTarget = usePlugins((s) => s.target);
   const targetPlugin = usePlugins((s) => s.plugins.find((p) => p.id === s.target?.id) ?? null);
-  useEffect(() => {
-    if (pluginTarget) setView('plugin-page');
-  }, [pluginTarget]);
-  // Loaded up front for the sidebar: plugin entries, and the Apps entry's needs-review count.
+  // Loaded up front for the sidebar: plugin entries, and the Catalog entry's needs-review count.
   useEffect(() => {
     void usePlugins.getState().reload();
     void useLocalMcp.getState().reload();
@@ -202,59 +303,107 @@ function Workspace() {
   const newThread = () => {
     // Shown explicitly: the store may reuse the selected thread, which an
     // app pane can have pushed off screen.
-    void newSession(otherPaneIds()).then(() => {
+    navigate(async () => {
+      stayAt('threads');
+      await newSession(otherPaneIds());
       const id = useAppStore.getState().selectedId;
       if (id) usePanes.getState().show(id);
     });
-    setView('threads');
   };
 
-  // Dragging from the Apps screen or a full-page app: show the panes to
+  /** A thread that runs here, to put something into: the open one, or a new one. */
+  const localThread = async (fresh: boolean) => {
+    const store = useAppStore.getState;
+    const open = store().sessions.find((s) => s.id === store().selectedId);
+    if (!fresh && open && open.runner !== 'cloud') return open.id;
+    await newSession(otherPaneIds());
+    const id = store().selectedId!;
+    if (store().sessions.find((s) => s.id === id)?.runner === 'cloud') store().setRunner(id, 'claude');
+    return id;
+  };
+  const takeFile = async (ref: string) => {
+    const id = await localThread(false);
+    useAppStore.getState().referenceFiles(id, [ref]);
+    await showThread(id);
+    focusComposer();
+  };
+  const takeMember = async (kind: 'mcp' | 'skill', memberId: string) => {
+    const id = await localThread(true);
+    await showThread(id);
+    focusComposer();
+    const { sessions: all, toggleMember } = useAppStore.getState();
+    const session = all.find((s) => s.id === id);
+    if (!session?.[kind === 'mcp' ? 'mcpIds' : 'skillIds'].includes(memberId)) await toggleMember(id, kind, memberId);
+  };
+
+  const takeAgent = async (agent: CatalogItem) => {
+    const id = await localThread(true);
+    useAppStore.getState().setRunner(id, 'cloud', agent);
+    await showThread(id);
+    focusComposer();
+  };
+
+  // Dragging from the Catalog or a full-page app: show the panes to
   // drop on, and go back if the drag is cancelled.
   const dragging = usePanes((s) => !!s.drag);
-  const beforeDrag = useRef<{ view: ViewMode; tree: Node } | null>(null);
   useEffect(() => {
-    if (dragging) {
-      if (view === 'threads') return;
-      beforeDrag.current = { view, tree: usePanes.getState().tree };
-      setView('threads');
-    } else if (beforeDrag.current) {
-      const { view: prev, tree: before } = beforeDrag.current;
-      beforeDrag.current = null;
-      if (usePanes.getState().tree === before) setView(prev);
-    }
+    if (!dragging) return;
+    const { view: was, inside } = useHistory.getState();
+    const { tree: before } = usePanes.getState();
+    let dropped = () => {};
+    // One step, if the drop changes what is shown.
+    navigate(() => new Promise<void>((done) => (dropped = done)));
+    if (was !== 'threads') stayAt('threads');
+    return () => {
+      if (was !== 'threads' && usePanes.getState().tree === before) stayAt(was, inside[was]);
+      dropped();
+    };
   }, [dragging]);
 
-  const openGroup = (id: string) => {
-    useGroups.getState().open(id);
-    setView('threads');
-  };
+  const openGroup = (id: string) =>
+    navigate(() => {
+      useGroups.getState().open(id);
+      stayAt('threads');
+    });
 
   useHotkeys({
     // ⌘T: a new thread in the focused pane.
+    // Above the workspaces, a task: its start says who gets it and where.
     newThread: () => {
+      if (inInbox || view === 'events') return command();
       newThread();
       focusComposer();
     },
     // ⌘\: a new thread beside the focused one, while there is room.
     splitRight: () => {
       const p = usePanes.getState();
-      if (view !== 'threads' || !p.split(p.focusedKey, 'right')) return;
-      void newSession(threadIds(p.tree));
+      if (view !== 'threads' || leaves(p.tree).length >= MAX_PANES) return;
+      navigate(async () => {
+        p.split(p.focusedKey, 'right');
+        await newSession(threadIds(p.tree));
+        const id = useAppStore.getState().selectedId;
+        if (id) usePanes.getState().show(id);
+      });
       focusComposer();
     },
-    closePane: () => view === 'threads' && usePanes.getState().close(usePanes.getState().focusedKey),
+    // ⌘W: the tab on top of the side panel first, then the pane.
+    closePane: () => !closeOnScreen() && view === 'threads' && usePanes.getState().close(usePanes.getState().focusedKey),
     focusPane: (n) => {
       const l = leaves(usePanes.getState().tree)[n - 1];
       if (!l) return;
-      usePanes.getState().focus(l.key);
-      setView('threads');
+      navigate(() => {
+        usePanes.getState().focus(l.key);
+        stayAt('threads');
+      });
     },
     toggleMaximize: () => {
       if (view === 'threads') usePanes.getState().toggleMaximize();
     },
     escape: () => maximized && usePanes.getState().toggleMaximize(),
     toggleSidebar: toggleNav,
+    // ⌘K: a command for any agent, from anywhere.
+    quickCommand: command,
+    openWorkspace,
     // ⌘S: name the split as a group (an open group already saves itself).
     saveGroup: () => {
       const g = useGroups.getState();
@@ -279,63 +428,93 @@ function Workspace() {
           column, and the content gets the whole window. */}
       <div
         inert={!navOpen}
-        style={{ width: navOpen ? SIDEBAR_WIDTH + (railShown ? RAIL_WIDTH : 0) : 0 }}
+        data-nav
+        style={{ width: !navOpen ? 0 : listAlone ? '100%' : railWidth + (overAll ? 0 : !inInbox ? SIDEBAR_WIDTH : listAway ? 0 : listWidth) }}
         className="flex shrink-0 overflow-hidden transition-[width] duration-200 ease-out motion-reduce:transition-none"
       >
-        <WorkspaceRail />
-        <Sidebar
+        <WorkspaceRail
           view={view}
-          openIds={openIds}
-          onChangeView={setView}
-          onOpenThread={openThread}
-          onNewThread={newThread}
-          onOpenGroup={openGroup}
+          onView={openView}
+          onWorkspace={openWorkspace}
+          footer={overAll && <AccountMenu onSecrets={() => openView('secrets')} />}
         />
+        {overAll ? null : inInbox ? (
+          <div inert={listAway} className={cn('flex min-w-0', listAlone && 'flex-1')}>
+            <InboxList alone={listAlone} onLeave={railShown ? undefined : () => openView('threads')} onNew={command} footer={<SidebarFooter onSecrets={() => openView('secrets')} />} />
+          </div>
+        ) : (
+          <Sidebar
+            view={view}
+            openIds={openIds}
+            onChangeView={openView}
+            onOpenThread={openThread}
+            onNewThread={newThread}
+            onOpenGroup={openGroup}
+          />
+        )}
       </div>
       <SidebarToggle open={navOpen} onToggle={toggleNav} />
+      <HistoryButtons />
       <main className="flex min-w-0 flex-1 flex-col bg-background">
-        <MainHeader
-          title={
-            view === 'app-page'
-              ? shownApp?.title
-              : view === 'inbox'
-              ? 'Inbox'
-              : view === 'apps'
-              ? 'Apps'
-              : view === 'secrets'
-              ? 'Secrets'
-              : view === 'plugin-page'
-              ? targetPlugin?.title
-                  : view !== 'threads' || !sole?.content
-                  ? undefined
-                  : sole.content.kind !== 'thread'
-                  ? soleTitle
-                  : selected && selected.messages.length > 0
-                  ? selected.title
-                  : undefined
-          }
-          maximized={view === 'threads' && maximized !== null}
-          navOpen={navOpen}
-          group={view === 'threads' && (groupOpen || split) ? <GroupBar canSave={paneList.length > 1} /> : undefined}
-        />
+        {/* Beside the open list, what is open has a header of its own. */}
+        {(!inInbox || !navOpen || narrow) && (
+          <MainHeader
+            title={
+              view === 'app-page'
+                ? shownApp?.title
+                : inInbox
+                ? listAway ? undefined : 'Inbox'
+                : isEvents(view)
+                ? 'Events'
+                : view === 'files'
+                ? 'Files'
+                : view === 'catalog'
+                ? 'Catalog'
+                : view === 'secrets'
+                ? 'Secrets'
+                : view === 'plugin-page'
+                ? targetPlugin?.title
+                    : view !== 'threads' || !sole?.content
+                    ? undefined
+                    : sole.content.kind !== 'thread'
+                    ? soleTitle
+                    : selected && selected.messages.length > 0
+                    ? selected.title
+                    : undefined
+            }
+            maximized={view === 'threads' && maximized !== null}
+            navOpen={navOpen}
+            group={view === 'threads' && (groupOpen || split) ? <GroupBar canSave={paneList.length > 1} /> : undefined}
+          />
+        )}
+        <ViewBoundary of={`${view} ${workspaceId}`}>
         {view === 'threads' && <SplitView overId={overId} />}
-        {view === 'inbox' && <InboxView onOpenThread={openThread} />}
+        {/* Without a workspace: those of all. */}
+        {isEvents(view) && <EventsPage of={view === 'events' ? '' : (workspaceId ?? '')} onOpenThread={openThread} />}
+        {inInbox && <InboxView view="inbox" onOpenThread={openThread} back={narrow} onShowList={navOpen ? undefined : () => setNav('open')} />}
+        {view === 'files' && <FilesView key={workspaceId} onUse={takeFile} />}
+        {view === 'catalog' && (
+          <CatalogView key={workspaceId} onUseConnector={(id) => takeMember('mcp', id)} onUseSkill={(id) => takeMember('skill', id)} onAgent={takeAgent} />
+        )}
         {view === 'app-page' &&
           (shownApp ? (
             <AppView key={shownApp.key} app={shownApp} />
           ) : (
             <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-              This app is gone. Open it from Apps.
+              This app is gone. Open it from the Catalog.
             </div>
           ))}
-        {view === 'apps' && <AppsPanel connected={connected} />}
-        {view === 'secrets' && <SecretsView />}
         {view === 'plugin-page' &&
           (targetPlugin?.enabled && pluginTarget ? (
             <PluginFrame key={targetPlugin.id} plugin={targetPlugin} hash={pluginTarget.hash} />
           ) : (
             <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">This app is off or gone.</div>
           ))}
+        </ViewBoundary>
+        <ViewBoundary of={null}>
+          {/* Kept once opened: a secret being typed must not go anywhere but into its form. */}
+          {(view === 'secrets' || secretsOpened.current) && <SecretsView shown={view === 'secrets'} />}
+        </ViewBoundary>
       </main>
       <DragLayer />
     </div>
@@ -357,7 +536,7 @@ function SidebarToggle({ open, onToggle }: { open: boolean; onToggle: () => void
             onClick={onToggle}
             aria-label={label}
             aria-expanded={open}
-            className="fixed top-[3px] left-[76px] z-40 flex size-[22px] items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.07] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+            className="fixed top-[15px] left-[82px] z-40 flex size-[22px] items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.07] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <PanelLeft className="size-[15px]" />
           </button>
@@ -380,7 +559,7 @@ function MainHeader({
 }: {
   title?: string;
   maximized: boolean;
-  /** closed: the traffic lights and sidebar toggle sit over this header's left end */
+  /** closed: the traffic lights, the sidebar toggle, Back and Forward sit over this header's left end */
   navOpen: boolean;
   group?: ReactNode;
 }) {
@@ -389,16 +568,15 @@ function MainHeader({
       data-tauri-drag-region
       className={cn(
         'relative flex h-[52px] shrink-0 items-center justify-center transition-[padding] duration-200',
-        navOpen ? 'px-20' : 'px-28',
+        navOpen ? 'px-32' : 'px-40',
       )}
     >
       {group || (
         <>
-          {title && <span className="truncate text-[13px] font-medium text-foreground/80">{title}</span>}
-          {maximized && <span className="ml-2 shrink-0 text-[11px] text-muted-foreground-subtle">Esc to go back</span>}
+          {title && <span className="truncate text-compact font-medium text-foreground/80">{title}</span>}
+          {maximized && <span className="ml-2 shrink-0 text-meta text-muted-foreground-subtle">Esc to go back</span>}
         </>
       )}
-      <AccountMenu />
     </div>
   );
 }
@@ -440,7 +618,7 @@ function NameInput({
         }
       }}
       className={cn(
-        'min-w-0 rounded-md border border-border bg-background px-2 py-0.5 text-[13px] outline-none focus:border-muted-foreground/40',
+        'min-w-0 rounded-md border border-border bg-background px-2 py-0.5 text-compact outline-none focus:border-muted-foreground/40',
         className,
       )}
     />
@@ -463,7 +641,7 @@ function GroupBar({ canSave }: { canSave: boolean }) {
     return (
       <>
         <div className="flex min-w-0 items-center gap-1.5">
-          <LayoutGrid className="size-3.5 shrink-0 text-muted-foreground" />
+          <Columns2 className="size-3.5 shrink-0 text-muted-foreground" />
           {renaming ? (
             <NameInput
               initial={active.name}
@@ -478,16 +656,16 @@ function GroupBar({ canSave }: { canSave: boolean }) {
             <button
               onClick={() => setRenaming(true)}
               title="Rename group"
-              className="truncate rounded-md px-1.5 py-0.5 text-[13px] font-medium text-foreground/80 hover:bg-accent"
+              className="truncate rounded-md px-1.5 py-0.5 text-compact font-medium text-foreground/80 hover:bg-accent"
             >
               {active.name}
             </button>
           )}
-          {maximized && <span className="shrink-0 text-[11px] text-muted-foreground-subtle">Esc to go back</span>}
+          {maximized && <span className="shrink-0 text-meta text-muted-foreground-subtle">Esc to go back</span>}
         </div>
         <button
           onClick={() => g.close()}
-          className="absolute right-12 rounded-md px-2 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="absolute right-12 rounded-md px-2 py-1 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           Close group
         </button>
@@ -498,33 +676,33 @@ function GroupBar({ canSave }: { canSave: boolean }) {
   if (naming)
     return (
       <div className="flex min-w-0 items-center gap-1.5">
-        <LayoutGrid className="size-3.5 shrink-0 text-muted-foreground" />
+        <Columns2 className="size-3.5 shrink-0 text-muted-foreground" />
         <NameInput
           initial={defaultGroupName(tree)}
           onSubmit={(name) => g.save(name)}
           onCancel={() => g.setNaming(false)}
           className="w-72"
         />
-        <span className="shrink-0 text-[11px] text-muted-foreground-subtle">↵ to save</span>
+        <span className="shrink-0 text-meta text-muted-foreground-subtle">↵ to save</span>
       </div>
     );
   return (
     <button
       onClick={() => g.setNaming(true)}
-      className="absolute right-12 flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      className="absolute right-12 flex items-center gap-1.5 rounded-md px-2 py-1 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
     >
-      <LayoutGrid className="size-3.5" />
+      <Columns2 className="size-3.5" />
       Save group
-      <kbd className="text-[11px] text-muted-foreground-subtle">⌘S</kbd>
+      <kbd className="text-meta text-muted-foreground-subtle">⌘S</kbd>
     </button>
   );
 }
 
 /**
  * Window-level shortcuts: ⌘T new thread in the focused pane, ⌘\ split it
- * with a new thread, ⌘W close the focused pane, ⌘1–⌘4 focus pane N, ⌘[ / ⌘]
- * previous/next pane, ⌘↵ maximize/restore the focused pane, ⌘S save the
- * split as a group, ⌘B show/hide the sidebar, Esc restore,
+ * with a new thread, ⌘W close the side panel's tab, then the focused pane, ⌘1–⌘4 focus pane N, ⌘⇧[ / ⌘⇧]
+ * previous/next pane (⌘[ / ⌘] are Back and Forward: HistoryButtons), ⌘↵ maximize/restore the focused pane, ⌘S save the
+ * split as a group, ⌘B show/hide the sidebar, ⌘K command an agent, Esc restore,
  * ⌃1–⌃9 workspaces. Handlers are read from a ref so the listener is
  * registered once.
  */
@@ -538,6 +716,8 @@ function useHotkeys(h: {
   saveGroup: () => void;
   toggleSidebar: () => void;
   step: (dir: 1 | -1) => void;
+  openWorkspace: (id: string) => void;
+  quickCommand: () => void;
 }) {
   const ref = useRef(h);
   ref.current = h;
@@ -549,7 +729,7 @@ function useHotkeys(h: {
         const ws = useAppStore.getState().workspaces[Number(e.key) - 1];
         if (ws) {
           e.preventDefault();
-          void useAppStore.getState().setWorkspace(ws.id);
+          ref.current.openWorkspace(ws.id);
         }
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 't') {
         e.preventDefault();
@@ -567,6 +747,9 @@ function useHotkeys(h: {
       } else if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         ref.current.saveGroup();
+      } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        ref.current.quickCommand();
       } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
         // ⌘ only: ⌃B moves the caret back in macOS text fields.
         e.preventDefault();
@@ -574,9 +757,9 @@ function useHotkeys(h: {
       } else if (mod && e.key === 'Enter') {
         e.preventDefault();
         ref.current.toggleMaximize();
-      } else if (mod && (e.key === ']' || e.key === '[')) {
+      } else if (mod && e.shiftKey && !e.altKey && bracket(e)) {
         e.preventDefault();
-        ref.current.step(e.key === ']' ? 1 : -1);
+        ref.current.step(bracket(e) as 1 | -1);
       } else if (e.key === 'Escape' && !e.defaultPrevented) {
         // Menus and dialogs handle Escape first and mark it handled.
         ref.current.escape();
@@ -589,64 +772,63 @@ function useHotkeys(h: {
 
 /* ── Workspace rail: switch orgs like Slack ─────────── */
 
-function initials(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  return ((words[0]?.[0] ?? '?') + (words[1]?.[0] ?? '')).toUpperCase();
-}
-
-/** Stable, muted colour per workspace so the squares are told apart at a glance. */
-function hue(id: string): number {
-  let h = 0;
-  for (const c of id) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return h;
-}
-
-function WorkspaceAvatar({ workspace: w }: { workspace: WorkspaceInfo }) {
-  const [broken, setBroken] = useState<string | null>(null);
-  const logo = w.logoUrl && w.logoUrl !== broken ? w.logoUrl : null;
+function CountBadge({ count }: { count: number }) {
+  if (!count) return null;
   return (
-    <span
-      style={logo ? undefined : { backgroundColor: `hsl(${hue(w.id)} 38% 50%)` }}
-      className={cn(
-        'flex size-10 items-center justify-center overflow-hidden rounded-[12px] text-[13px] font-semibold text-white transition-transform group-active:scale-95',
-        logo && 'bg-white ring-1 ring-black/10 ring-inset',
-      )}
-    >
-      {logo ? <img src={logo} alt="" className="size-full object-cover" onError={() => setBroken(logo)} /> : initials(w.name)}
+    <span className="absolute top-0 right-0 flex h-4 min-w-4 items-center justify-center rounded-full bg-secondary px-1 text-[10px] leading-none font-medium text-foreground tabular-nums ring-2 ring-sidebar">
+      {count > 99 ? '99+' : count}
     </span>
   );
 }
 
-function WorkspaceRail() {
-  const workspaces = useAppStore((s) => s.workspaces);
+const railItem = (active: boolean) =>
+  cn(
+    'relative flex size-11 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+    active ? 'bg-sidebar-accent' : 'hover:bg-sidebar-hover',
+  );
+
+/** What needs you in any of them on top, then the workspaces. */
+function WorkspaceRail({ view, onView, onWorkspace, footer }: { view: ViewMode; onView: (v: ViewMode) => void; onWorkspace: (id: string) => void; /** where there is no sidebar for it */ footer?: ReactNode }) {
+  const workspaces = useKnownWorkspaces();
   const workspaceId = useAppStore((s) => s.workspaceId);
-  const setWorkspace = useAppStore((s) => s.setWorkspace);
+  const { count, alerts, counts } = useInbox();
+  const above = view === 'inbox' || view === 'events';
   // One workspace needs no switcher.
   if (workspaces.length < 2) return null;
 
   return (
-    <nav style={{ width: RAIL_WIDTH }} className="relative flex shrink-0 flex-col items-center gap-2.5 bg-sidebar pb-3">
+    <nav style={{ width: RAIL_WIDTH }} className="relative flex shrink-0 flex-col items-center gap-1 bg-sidebar pb-3">
       <div data-tauri-drag-region className="h-[52px] w-full shrink-0" />
-      <span aria-hidden className="pointer-events-none absolute top-[52px] right-0 bottom-0 w-px bg-border" />
+      <span aria-hidden className="pointer-events-none absolute top-[52px] right-0 bottom-0 w-px bg-sidebar-border" />
       <TooltipProvider>
+        {([
+          { of: 'inbox', icon: Inbox, name: 'Inbox', count, waits: 'waiting' },
+          { of: 'events', icon: Radio, name: 'Events', count: alerts, waits: 'to look into' },
+        ] as const).map(({ of, icon: Icon, name, count: n, waits }) => (
+          <Tooltip key={of}>
+            <TooltipTrigger asChild>
+              <button onClick={() => onView(of)} aria-label={n ? `${name}, ${n} ${waits}` : name} aria-current={view === of} className={railItem(view === of)}>
+                <Icon className={cn('size-[18px]', view === of ? 'text-sidebar-accent-foreground' : 'text-muted-foreground')} strokeWidth={1.75} />
+                <CountBadge count={n} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{name} of every workspace</TooltipContent>
+          </Tooltip>
+        ))}
+        <span aria-hidden className="my-1 h-px w-6 shrink-0 bg-sidebar-border" />
         {workspaces.map((w, i) => {
-          const active = w.id === workspaceId;
+          const active = w.id === workspaceId && !above;
           return (
             <Tooltip key={w.id}>
               <TooltipTrigger asChild>
                 <button
-                  onClick={() => void setWorkspace(w.id)}
-                  aria-label={w.name}
+                  onClick={() => onWorkspace(w.id)}
+                  aria-label={counts[w.id] ? `${w.name}, ${counts[w.id]} waiting` : w.name}
                   aria-current={active}
-                  className="group relative flex items-center"
+                  className={railItem(active)}
                 >
-                  <span
-                    className={cn(
-                      'absolute -left-4 w-1 rounded-r-full bg-foreground transition-all',
-                      active ? 'h-7' : 'h-0 group-hover:h-3',
-                    )}
-                  />
-                  <WorkspaceAvatar workspace={w} />
+                  <WorkspaceAvatar workspace={w} className={cn('size-7 text-meta', active && 'text-foreground')} />
+                  <CountBadge count={counts[w.id] ?? 0} />
                 </button>
               </TooltipTrigger>
               <TooltipContent side="right">
@@ -657,6 +839,7 @@ function WorkspaceRail() {
           );
         })}
       </TooltipProvider>
+      {footer && <div className="mt-auto pt-2">{footer}</div>}
     </nav>
   );
 }
@@ -679,21 +862,20 @@ function Sidebar({
   onNewThread: () => void;
   onOpenGroup: (id: string) => void;
 }) {
-  const sessions = useAppStore((s) => s.sessions);
   const selectedId = useAppStore((s) => s.selectedId);
-  const running = useAppStore((s) => s.running);
   const inThreads = view === 'threads';
-  const cloudInbox = useAppStore((s) => s.cloudInbox);
-  const approvals = useAppStore((s) => s.approvals);
+  const [query, setQuery] = useState('');
   const appsAttention = useAppsAttention();
-  const inboxCount = useMemo(
-    () => localInbox(sessions, running, approvals).length + cloudInbox.filter((i) => i.status !== 'completed').length,
-    [sessions, running, approvals, cloudInbox],
-  );
+  const { count: inboxCount, events } = useInbox();
+  // With several workspaces the inbox is above them, in the rail.
+  const railShown = useKnownWorkspaces().length > 1;
+  const workspaceId = useAppStore((s) => s.workspaceId);
+  const workspace = useKnownWorkspaces().find((w) => w.id === workspaceId);
+  const alerts = events.find((e) => e.of === workspaceId)?.rows.filter((r) => !r.thread).length ?? 0;
 
   // The middle's sections, in the user's order: sections with nothing to show
   // keep their saved place for when they come back.
-  const hasPinned = usePinnedApps((s) => s.pinned.length > 0);
+  const hasPinned = useSidebarPins().length > 0;
   const hasGroups = useGroups((s) => s.groups.length > 0);
   const plugins = usePlugins((s) => s.plugins);
   const pluginTarget = usePlugins((s) => s.target?.id);
@@ -714,73 +896,105 @@ function Sidebar({
   }, [hasPinned, hasGroups, pluginById, hidden, savedOrder]);
 
   return (
-    <aside data-sidebar style={{ width: SIDEBAR_WIDTH }} className="flex shrink-0 flex-col bg-sidebar text-sidebar-foreground">
+    <aside data-sidebar style={{ width: SIDEBAR_WIDTH }} className="flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
       {/* Drag handle — macOS traffic lights float over this strip (see hiddenTitle/titleBarStyle in tauri.conf.json). */}
       <div data-tauri-drag-region className="h-[52px] shrink-0 pl-20" />
 
       <div className="px-2.5">
+        {/* Whose files and threads these are; with one workspace there is nothing to mix up. */}
+        {railShown && workspace && (
+          <h1 title={workspace.name} className="mb-1.5 flex h-8 items-center gap-2 px-2 text-control">
+            <WorkspaceAvatar workspace={workspace} className="size-5 rounded-sm text-[9px]" />
+            <span className="truncate">{workspace.name}</span>
+          </h1>
+        )}
         <button
           onClick={onNewThread}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-[7px] text-[13px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-hover"
+          className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-md border border-sidebar-border bg-background px-2 text-control text-foreground outline-none transition-colors hover:bg-sidebar-hover focus-visible:ring-2 focus-visible:ring-sidebar-ring"
         >
-          <SquarePen className="size-[15px] text-muted-foreground" />
+          <SquarePen className="size-4 text-muted-foreground" strokeWidth={1.75} />
           New thread
-          <kbd className="ml-auto text-[11px] font-normal text-muted-foreground-subtle">⌘T</kbd>
+          <kbd className="ml-auto font-sans text-meta font-normal text-muted-foreground">⌘T</kbd>
         </button>
+        {!railShown && (
+          <SidebarNavItem icon={Inbox} label="Inbox" count={inboxCount} active={view === 'inbox'} onClick={() => onChangeView('inbox')} />
+        )}
+        <SidebarNavItem icon={FileText} label="Files" active={view === 'files'} onClick={() => onChangeView('files')} />
+        {/* Of this workspace; with only one, that is all there are. */}
+        {(workspace || !railShown) && (
+          <SidebarNavItem icon={Radio} label="Events" count={alerts} active={isEvents(view)} onClick={() => onChangeView(railShown ? 'workspace-events' : isEvents(view) ? view : 'events')} />
+        )}
         <SidebarNavItem
-          icon={Inbox}
-          label="Inbox"
-          count={inboxCount}
-          active={view === 'inbox'}
-          onClick={() => onChangeView('inbox')}
-        />
-        <SidebarNavItem
-          icon={AppWindow}
-          label="Apps"
+          icon={LayoutGrid}
+          label="Catalog"
           count={appsAttention}
           attention
-          active={view === 'apps'}
+          active={view === 'catalog'}
           onClick={() => {
             useAppsScreen.getState().show(null);
-            onChangeView('apps');
+            goTo('catalog');
           }}
         />
-        <SidebarNavItem icon={KeyRound} label="Secrets" active={view === 'secrets'} onClick={() => onChangeView('secrets')} />
+        <ThreadSearchField query={query} onChange={setQuery} />
       </div>
+      <ThreadsNotice />
 
       {/* One scroll area for every section, so an open plugin panel never hides
           Threads. Radix wraps content in a display:table div that grows with
           the longest title; make it a block so titles truncate and row badges
           stay visible. */}
       <ScrollArea className="min-h-0 flex-1" viewportClassName="[&>div]:!block">
-        <SectionOrder.Provider value={order}>
-          <div className="flex flex-col px-2.5 pb-2">
-            {order.map((id, i) => (
-              <SidebarSection key={id} id={id} gap={i === 0 || !(isPluginSection(id) && isPluginSection(order[i - 1]))}>
-                {id === 'pinned' ? (
-                  <PinnedAppsSection active={view === 'app-page'} />
-                ) : id === 'groups' ? (
-                  <GroupsSection active={inThreads} onOpen={onOpenGroup} />
-                ) : id === 'threads' ? (
-                  <ThreadsSection
-                    inThreads={inThreads}
-                    openIds={openIds}
-                    selectedId={selectedId}
-                    onOpenThread={onOpenThread}
-                  />
-                ) : (
-                  <PluginEntry
-                    plugin={pluginById.get(id)!}
-                    active={view === 'plugin-page' && pluginTarget === pluginById.get(id)!.id}
-                  />
-                )}
-              </SidebarSection>
-            ))}
-          </div>
-        </SectionOrder.Provider>
+        {query.trim() ? (
+          <ThreadResults query={query} selectedId={inThreads ? selectedId : null} onOpenThread={onOpenThread} />
+        ) : (
+          <SectionOrder.Provider value={order}>
+            <div className="flex flex-col px-2.5 pb-2">
+              {order.map((id, i) => (
+                <SidebarSection key={id} id={id} gap={i === 0 || !(isPluginSection(id) && isPluginSection(order[i - 1]))}>
+                  {id === 'pinned' ? (
+                    <PinnedAppsSection active={view === 'app-page'} />
+                  ) : id === 'groups' ? (
+                    <GroupsSection active={inThreads} onOpen={onOpenGroup} />
+                  ) : id === 'threads' ? (
+                    <ThreadsSection
+                      inThreads={inThreads}
+                      openIds={openIds}
+                      selectedId={selectedId}
+                      onOpenThread={onOpenThread}
+                    />
+                  ) : (
+                    <PluginEntry
+                      plugin={pluginById.get(id)!}
+                      active={view === 'plugin-page' && pluginTarget === pluginById.get(id)!.id}
+                    />
+                  )}
+                </SidebarSection>
+              ))}
+            </div>
+          </SectionOrder.Provider>
+        )}
       </ScrollArea>
+      <SidebarFooter onSecrets={() => onChangeView('secrets')} />
       <SidebarDragLayer />
     </aside>
+  );
+}
+
+/** Under the sidebar, and under the inbox's list in its place: sign in, the account. */
+function SidebarFooter({ onSecrets }: { onSecrets: () => void }) {
+  const signedIn = useAppStore((s) => !!s.auth.user);
+  const login = useAppStore((s) => s.login);
+  return (
+    <div className="flex shrink-0 items-center gap-2 px-2.5 pt-1 pb-2.5">
+      {signedIn ? (
+        <span className="flex-1" />
+      ) : (
+        <Button variant="brand" size="sm" className="flex-1 text-control" onClick={() => void login()}>
+          Sign in
+        </Button>
+      )}
+      <AccountMenu onSecrets={onSecrets} />
+    </div>
   );
 }
 
@@ -813,7 +1027,8 @@ function ThreadsSection({
               // Drag onto the main area to open it in a split.
               onPointerDown={(e) => startThreadDrag(e, s.id)}
               className={cn(
-                'group flex cursor-default items-center gap-2 rounded-lg px-2.5 py-[7px] transition-colors select-none',
+                'group flex h-8 cursor-default items-center gap-2 rounded-md px-2 text-compact transition-colors select-none',
+                ROW_RING,
                 inThreads && selectedId === s.id
                   ? 'bg-sidebar-accent'
                   : inThreads && openIds.has(s.id)
@@ -821,28 +1036,19 @@ function ThreadsSection({
                     : 'hover:bg-sidebar-hover',
               )}
             >
-              <RunnerBadge runner={s.runner} className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-[13px] leading-tight">{s.title}</span>
+              <AgentMark runner={s.runner} agentId={s.agent?.id} name={s.agent?.name} size={14} className="text-muted-foreground" />
+              <RowLink title={s.runner === 'cloud' ? `${s.title} · ${agentLabel(s.agent?.name)}` : undefined}>{s.title}</RowLink>
               {approvals[s.id]?.length ? (
-                <span
-                  title="Waiting for your approval"
-                  className="shrink-0 rounded-full bg-amber-500/15 px-1.5 text-[10.5px] font-medium text-amber-700"
-                >
-                  {approvals[s.id].length}
-                </span>
+                <StatusIndicator kind="attention" label="Needs action" />
               ) : running[s.id] ? (
-                <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-chart-2" />
-              ) : (
-                <span className="shrink-0 text-[11px] text-muted-foreground-subtle group-hover:hidden">
-                  {s.runner === 'cloud' ? (s.agent?.name ?? 'Cloud') : RUNNER_LABEL[s.runner]}
-                </span>
-              )}
+                <StatusIndicator kind="running" label="Working" />
+              ) : null}
               <button
                 onClick={(e) => {
                   e.stopPropagation();
                   void deleteSession(s.id);
                 }}
-                className="hidden shrink-0 text-muted-foreground hover:text-foreground group-hover:block"
+                className={cn('shrink-0 text-muted-foreground hover:text-foreground', ROW_ACTION)}
                 aria-label="Delete thread"
               >
                 <X className="size-3.5" />
@@ -875,11 +1081,12 @@ function GroupsSection({ active, onOpen }: { active: boolean; onOpen: (id: strin
                 onClick={() => editing !== g.id && onOpen(g.id)}
                 title={`${g.name} — ${n} pane${n === 1 ? '' : 's'}`}
                 className={cn(
-                  'group flex cursor-default items-center gap-2 rounded-lg px-2.5 py-[7px] transition-colors select-none',
+                  'group flex h-8 cursor-default items-center gap-2 rounded-md px-2 text-compact transition-colors select-none',
+                  ROW_RING,
                   active && activeId === g.id ? 'bg-sidebar-accent' : 'hover:bg-sidebar-hover',
                 )}
               >
-                <LayoutGrid className="size-3.5 shrink-0 text-muted-foreground" />
+                <Columns2 className="size-3.5 shrink-0 text-muted-foreground" />
                 {editing === g.id ? (
                   <NameInput
                     initial={g.name}
@@ -888,12 +1095,12 @@ function GroupsSection({ active, onOpen }: { active: boolean; onOpen: (id: strin
                       setEditing(null);
                     }}
                     onCancel={() => setEditing(null)}
-                    className="flex-1 py-0 text-[12.5px]"
+                    className="flex-1 py-0 text-compact"
                   />
                 ) : (
-                  <span className="min-w-0 flex-1 truncate text-[13px] leading-tight">{g.name}</span>
+                  <RowLink>{g.name}</RowLink>
                 )}
-                <span className="shrink-0 text-[11px] text-muted-foreground-subtle tabular-nums group-hover:hidden">{n}</span>
+                <span className="shrink-0 text-meta text-muted-foreground-subtle tabular-nums group-hover:hidden group-has-[:focus-visible]:hidden">{n}</span>
                 {editing !== g.id && (
                   <>
                     <button
@@ -901,7 +1108,7 @@ function GroupsSection({ active, onOpen }: { active: boolean; onOpen: (id: strin
                         e.stopPropagation();
                         setEditing(g.id);
                       }}
-                      className="hidden shrink-0 text-muted-foreground hover:text-foreground group-hover:block"
+                      className={cn('shrink-0 text-muted-foreground hover:text-foreground', ROW_ACTION)}
                       aria-label={`Rename ${g.name}`}
                     >
                       <Pencil className="size-3" />
@@ -911,7 +1118,7 @@ function GroupsSection({ active, onOpen }: { active: boolean; onOpen: (id: strin
                         e.stopPropagation();
                         useGroups.getState().remove(g.id);
                       }}
-                      className="hidden shrink-0 text-muted-foreground hover:text-foreground group-hover:block"
+                      className={cn('shrink-0 text-muted-foreground hover:text-foreground', ROW_ACTION)}
                       aria-label={`Delete ${g.name}`}
                     >
                       <X className="size-3.5" />
@@ -927,9 +1134,16 @@ function GroupsSection({ active, onOpen }: { active: boolean; onOpen: (id: strin
   );
 }
 
-/** Apps pinned from the Apps screen, one click away. */
-function PinnedAppsSection({ active }: { active: boolean }) {
+/** What this workspace's sidebar shows. A cloud app of another workspace isn't its own; older pins don't say whose they are. */
+function useSidebarPins() {
   const pinned = usePinnedApps((s) => s.pinned);
+  const here = useAppStore((s) => s.workspaceId);
+  return pinned.filter((a) => a.kind === 'local' || !a.workspaceId || a.workspaceId === here);
+}
+
+/** Apps pinned from the Catalog, one click away. */
+function PinnedAppsSection({ active }: { active: boolean }) {
+  const pinned = useSidebarPins();
   const opened = usePinnedApps((s) => s.opened);
   const open = usePinnedApps((s) => s.open);
   const unpin = usePinnedApps((s) => s.unpin);
@@ -947,21 +1161,22 @@ function PinnedAppsSection({ active }: { active: boolean }) {
             onPointerDown={(e) => startPaneDrag(e, { kind: 'app', app: a })}
             title={`${a.title} — ${a.kind === 'local' ? 'on this device' : 'AgentArea'} · ${a.subtitle}`}
             className={cn(
-              'group flex cursor-default items-center gap-2 rounded-lg px-2.5 py-[6px] text-[13px] transition-colors select-none',
+              'group flex h-8 cursor-default items-center gap-2 rounded-md px-2 text-compact transition-colors select-none',
+              ROW_RING,
               active && opened?.key === a.key ? 'bg-sidebar-accent' : 'hover:bg-sidebar-hover',
             )}
           >
-            <EntityIcon name={a.title} icons={a.icons} seed={a.seed} className="size-4 rounded-[5px] text-[7px]" />
-            <span className="min-w-0 flex-1 truncate">{a.title}</span>
-            <span className="shrink-0 text-[10.5px] text-muted-foreground-subtle group-hover:hidden">
-              {a.kind === 'local' ? 'Local' : 'Cloud'}
-            </span>
+            <EntityIcon name={a.title} icons={a.icons} seed={a.seed} className="size-4 rounded-sm text-[7px]" />
+            <RowLink>{a.title}</RowLink>
+            {a.kind !== 'local' && (
+              <span className="shrink-0 text-meta text-muted-foreground-subtle group-hover:hidden group-has-[:focus-visible]:hidden">Cloud</span>
+            )}
             <button
               onClick={(e) => {
                 e.stopPropagation();
                 unpin(a.key);
               }}
-              className="hidden shrink-0 text-muted-foreground hover:text-foreground group-hover:block"
+              className={cn('shrink-0 text-muted-foreground hover:text-foreground', ROW_ACTION)}
               aria-label={`Unpin ${a.title}`}
             >
               <X className="size-3.5" />
@@ -993,30 +1208,24 @@ function SidebarNavItem({
     <button
       onClick={onClick}
       className={cn(
-        'flex w-full items-center gap-2 rounded-lg px-2.5 py-[7px] text-[13px] font-medium text-foreground/85 transition-colors',
+        'flex h-8 w-full items-center gap-2 rounded-md px-2 text-compact outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring',
         active ? 'bg-sidebar-accent' : 'hover:bg-sidebar-hover',
       )}
     >
-      <Icon className="size-[15px] text-muted-foreground" />
+      <Icon className={cn('size-4', active ? 'text-sidebar-accent-foreground' : 'text-muted-foreground')} strokeWidth={1.75} />
       {label}
-      {!!count &&
-        (attention ? (
-          <span
-            title={`${count} need${count === 1 ? 's' : ''} review`}
-            className="ml-auto rounded-full bg-amber-500/15 px-1.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-500"
-          >
-            {count}
-          </span>
-        ) : (
-          <span className="ml-auto rounded-full bg-foreground px-1.5 text-[10.5px] font-semibold text-background">{count}</span>
-        ))}
+      {!!count && (
+        <span title={attention ? `${count} need${count === 1 ? 's' : ''} review` : undefined} className="ml-auto px-1 text-caption font-medium tabular-nums">
+          {count > 99 ? '99+' : count}
+        </span>
+      )}
     </button>
   );
 }
 
 const CONNECTION = {
   connected: { dot: 'bg-status-success', label: 'Connected' },
-  connecting: { dot: 'bg-chart-2', label: 'Connecting…' },
+  connecting: { dot: 'bg-status-info', label: 'Connecting…' },
   offline: { dot: 'bg-destructive', label: 'Offline' },
 } as const;
 
@@ -1029,10 +1238,10 @@ function userInitials(name: string | undefined, email: string | undefined): stri
 }
 
 /**
- * The account, top right: theme, environment and connection, sign out. The
- * connection shows on the avatar only when something is wrong.
+ * The account, bottom left: who is signed in, theme, sign out. A broken
+ * connection shows only inside the menu, with a way to reconnect.
  */
-function AccountMenu() {
+function AccountMenu({ onSecrets }: { onSecrets: () => void }) {
   const theme = useAppStore((s) => s.settings.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const logout = useAppStore((s) => s.logout);
@@ -1050,33 +1259,33 @@ function AccountMenu() {
       <DropdownMenuTrigger asChild>
         <button
           aria-label={problem ? `Account — ${conn.label}` : 'Account'}
-          title={problem ? `${envLabel} · ${conn.label}` : (name ?? email ?? 'Not signed in')}
-          className="absolute right-3 flex size-7 items-center justify-center rounded-full bg-foreground/[0.07] text-[11px] font-semibold text-foreground/70 outline-none transition-colors hover:bg-foreground/[0.11] focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground data-[state=open]:bg-foreground/[0.13]"
+          title={problem ? `${envLabel} · ${conn.label}` : (name ?? email ?? 'Settings')}
+          className="relative flex size-7 shrink-0 items-center justify-center rounded-md bg-foreground/[0.07] text-meta font-semibold text-foreground/70 outline-none transition-colors hover:bg-foreground/[0.11] focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground data-[state=open]:bg-foreground/[0.13]"
         >
-          {userInitials(name, email)}
+          {signedIn ? userInitials(name, email) : <Settings className="size-3.5" />}
           {problem && (
             <span className={cn('absolute -right-px -bottom-px size-2.5 rounded-full ring-2 ring-background', conn.dot)} />
           )}
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" sideOffset={6} className="w-60">
+      <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-60">
         <div className="flex flex-col gap-1 px-2 py-1.5">
           {signedIn ? (
             <>
-              <span className="truncate text-[13px] font-medium text-foreground">{name ?? email}</span>
-              {name && <span className="truncate text-[11.5px] text-muted-foreground">{email}</span>}
-              <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-muted-foreground">
+              <span className="truncate text-compact font-medium text-foreground">{name ?? email}</span>
+              {name && <span className="truncate text-caption text-muted-foreground">{email}</span>}
+              <span className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
                 <span className={cn('size-1.5 shrink-0 rounded-full', conn.dot, status === 'connecting' && 'animate-pulse')} />
                 <span className="truncate">
                   {envLabel} · {conn.label}
                 </span>
               </span>
               {status === 'offline' && connectionError && (
-                <span className="text-[11px] break-words text-destructive">{connectionError}</span>
+                <span className="text-meta break-words text-status-danger">{connectionError}</span>
               )}
               {status === 'offline' && (
                 <button
-                  className="self-start text-[11.5px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                  className="self-start text-caption text-muted-foreground underline underline-offset-2 hover:text-foreground"
                   onClick={() => void connect()}
                 >
                   Reconnect
@@ -1084,10 +1293,16 @@ function AccountMenu() {
               )}
             </>
           ) : (
-            <span className="text-[13px] font-medium text-foreground">Not signed in</span>
+            <span className="text-compact font-medium text-foreground">Settings</span>
           )}
         </div>
         <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={onSecrets}>
+          <KeyRound /> Secrets
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => void manageNotifications()}>
+          <Bell /> Notifications
+        </DropdownMenuItem>
         {/* Stays open: the flip is the feedback. */}
         <DropdownMenuItem
           onSelect={(e) => {
@@ -1098,11 +1313,14 @@ function AccountMenu() {
           {theme === 'dark' ? <Sun /> : <Moon />}
           {theme === 'dark' ? 'Light mode' : 'Dark mode'}
         </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={logout}>
-          {signedIn ? <LogOut /> : <LogIn />}
-          {signedIn ? 'Sign out' : 'Sign in'}
-        </DropdownMenuItem>
+        {signedIn && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={logout}>
+              <LogOut /> Sign out
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

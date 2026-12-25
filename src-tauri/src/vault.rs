@@ -471,7 +471,7 @@ impl Redactor {
     }
 }
 
-/// Appended to a turn's prompt when the vault has secrets, so the agent knows
+/// For the system prompt when the vault has secrets, so the agent knows
 /// what the markers mean and how to use a secret without seeing it.
 pub fn agent_hint(names: &[String], tools: bool) -> String {
     let mut hint = format!(

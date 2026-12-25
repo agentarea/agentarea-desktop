@@ -13,11 +13,15 @@ export interface PluginFrameProps {
   page?: string;
   /** `#hash` handed to the page, e.g. which file to show */
   hash?: string;
+  /** the page asks for another of its views: shown here instead of full-width */
+  onOpen?: (hash: string) => void;
   className?: string;
 }
 
-export function PluginFrame({ plugin, page, hash, className }: PluginFrameProps) {
+export function PluginFrame({ plugin, page, hash, onOpen, className }: PluginFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const opens = useRef(onOpen);
+  opens.current = onOpen;
   const src = useMemo(() => {
     try {
       return pluginUrl(plugin.id, page ?? plugin.entry) + (hash ? `#${hash}` : '');
@@ -34,6 +38,11 @@ export function PluginFrame({ plugin, page, hash, className }: PluginFrameProps)
       const { id, method, params } = event.data;
       let reply: BridgeResponse;
       try {
+        if (method === 'ui.open' && opens.current) {
+          const to = (params as { hash?: unknown } | null)?.hash;
+          opens.current(typeof to === 'string' ? to : '');
+          return frame.postMessage({ type: 'aa:response', id, result: { ok: true } }, '*');
+        }
         reply = { type: 'aa:response', id, result: await runBridgeMethod(plugin.id, method, params) };
       } catch (e) {
         reply = { type: 'aa:response', id, error: e instanceof Error ? e.message : String(e) };

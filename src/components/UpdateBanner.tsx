@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { Button } from '@/components/ui/button';
+import { flushThreads } from '@/lib/threads';
 import { useUpdates } from '@/lib/updates';
 
 // Checks the release feed once per launch and whenever the account menu asks;
@@ -25,7 +26,11 @@ export function UpdateBanner() {
     setInstalling(true);
     setInstallError(null);
     try {
-      await update.downloadAndInstall();
+      // The installer (Windows) and the restart both end the app without closing the window.
+      await update.download();
+      await flushThreads();
+      await update.install();
+      await flushThreads();
       await relaunch();
     } catch (e) {
       console.error('update install failed', e);

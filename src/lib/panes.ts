@@ -15,7 +15,7 @@ import type { AppRef } from './pinnedApps';
 export const MAX_PANES = 4;
 
 export type Zone = 'left' | 'right' | 'top' | 'bottom' | 'center';
-/** What a pane shows. Apps carry their whole ref, so a pane opens them without the Apps screen. */
+/** What a pane shows. Apps carry their whole ref, so a pane opens them without the Catalog. */
 export type PaneContent = { kind: 'thread'; id: string } | { kind: 'app'; app: AppRef } | { kind: 'plugin'; id: string };
 export interface Leaf {
   kind: 'leaf';
@@ -188,7 +188,7 @@ interface PanesState {
   /** empty a pane (the last one can't close) */
   clear: (key: string) => void;
   /** replace the whole layout, e.g. with a saved group's */
-  restore: (tree: Node, focusedKey?: string) => void;
+  restore: (tree: Node, focusedKey?: string, opts?: { maximized?: string | null; /** panes to leave out */ without?: Set<string> }) => void;
   /** keep just the focused pane */
   single: () => void;
   /** add an empty pane beside `key`, focused; false when there is no room */
@@ -227,6 +227,8 @@ export const usePanes = create<PanesState>((set, get) => {
       const l = leaves(get().tree).find((x) => x.key === key);
       if (!l) return;
       if (get().focusedKey !== key) set({ focusedKey: key });
+      // An enlarged pane hides the others: it is the focused one that is enlarged.
+      if (get().maximized && get().maximized !== key) set({ maximized: key });
       const id = threadOf(l);
       const app = useAppStore.getState();
       // A deleted thread (a group's dangling pane) is not selectable.
@@ -234,23 +236,28 @@ export const usePanes = create<PanesState>((set, get) => {
     },
 
     show: (sessionId) => {
-      const { tree, focusedKey } = get();
+      const { tree, focusedKey, maximized } = get();
       const open = leaves(tree).find((l) => threadOf(l) === sessionId);
-      if (open) return open.key !== focusedKey ? set({ focusedKey: open.key }) : undefined;
+      const key = open?.key ?? focusedKey;
+      if (key !== focusedKey || (maximized && maximized !== key)) set({ focusedKey: key, maximized: maximized && key });
+      if (open) return;
       set({ tree: mapLeaves(tree, (l) => (l.key === focusedKey ? { ...l, content: thread(sessionId) } : l)) });
     },
 
     clear: (key) => set({ tree: mapLeaves(get().tree, (l) => (l.key === key ? { ...l, content: null } : l)) }),
 
-    restore: (tree, focusedKey) => {
+    restore: (saved, focusedKey, { maximized = null, without } = {}) => {
+      let tree = saved;
+      for (const key of without ?? []) tree = removeLeaf(tree, key) ?? tree;
       // Fresh keys: a saved tree's could clash with panes made since.
       const keys = new Map<string, string>();
       const next = mapLeaves(tree, (l) => {
         keys.set(l.key, newKey());
         return { ...l, key: keys.get(l.key)! };
       });
-      set({ tree: next, maximized: null });
-      get().focus(keys.get(focusedKey ?? '') ?? leaves(next)[0].key);
+      const focused = keys.get(focusedKey ?? '') ?? leaves(next)[0].key;
+      set({ tree: next, focusedKey: focused, maximized: (next.kind === 'split' && keys.get(maximized ?? '')) || null });
+      get().focus(focused);
     },
 
     single: () => {

@@ -32,11 +32,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Geist font
+## Inter font
 
-`src/assets/fonts/Geist-Variable.woff2` is the
-[Geist](https://github.com/vercel/geist-font) typeface, licensed under the SIL
-Open Font License 1.1 (full text in `src/assets/fonts/OFL.txt`).
+`src/assets/fonts/Inter-*.woff2` are subsets (Latin, Cyrillic and the ruble sign)
+of the [Inter](https://github.com/rsms/inter) typeface, licensed under the SIL
+Open Font License 1.1 (full text in `src/assets/fonts/Inter-OFL.txt`).
 
 ## Brand marks
 

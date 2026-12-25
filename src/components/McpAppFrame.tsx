@@ -13,6 +13,7 @@ import {
   type McpUiResourceCsp,
   type McpUiResourcePermissions,
 } from '@modelcontextprotocol/ext-apps/app-bridge';
+import { ErrorDetails } from '@/components/ErrorDetails';
 import type { McpAppResource } from '@/lib/api';
 import { parseAppLink, type AppLink } from '@/lib/appLinks';
 import type { CallAppTool } from '@/lib/mcp-apps/tool-result';
@@ -312,10 +313,12 @@ export function McpAppFrame({
         <div className="absolute inset-0 flex items-center justify-center bg-background/95 p-6">
           <div
             role="alert"
-            className="max-w-lg rounded-lg border border-destructive/30 bg-destructive/5 p-5 text-sm text-destructive"
+            className="max-w-lg rounded-lg border border-border bg-card p-5 text-sm text-status-danger"
           >
             <p className="font-medium">{FAILURE_TITLES[failure.kind]}</p>
-            <p className="mt-2 break-words">{failure.message}</p>
+            <div className="mt-2 text-compact break-words text-muted-foreground">
+              <ErrorDetails text={failure.message} />
+            </div>
           </div>
         </div>
       )}

@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <title>Context</title>
 <style>
-  :root { --fg:#0d0d0d; --muted:#8f8f8f; --hover:#efefef; --active:#e8e8e8; --line:#e6e6e6;
-          --local:#5c5c5c; --local-bg:#efefef; --cloud:#2563eb; --cloud-bg:#e9f0fe; --card:#fff; }
+  :root { --fg:#0d0d0d; --muted:#8f8f8f; --hover:#efefef; --active:#e8e8e8; --side:#f9f9f9;
+          --local:#5c5c5c; --local-bg:#efefef; --cloud:#2563eb; --cloud-bg:#e9f0fe; }
   @media (prefers-color-scheme: dark) {
-    :root { --fg:#ececec; --muted:#8a8a8a; --hover:#2a2a2a; --active:#333; --line:#333;
-            --local:#b5b5b5; --local-bg:#2c2c2c; --cloud:#7aa7ff; --cloud-bg:rgba(59,130,246,.18); --card:#1f1f1f; }
+    :root { --fg:#ececec; --muted:#8a8a8a; --hover:#2a2a2a; --active:#333; --side:#171717;
+            --local:#b5b5b5; --local-bg:#2c2c2c; --cloud:#7aa7ff; --cloud-bg:rgba(59,130,246,.18); }
   }
   html, body { margin:0; background:transparent; color:var(--fg); font:13px/1.35 -apple-system, system-ui, sans-serif; }
-  body { padding:0 10px 10px; }
+  body { padding:0 4px 18px; }
   .bar { display:flex; gap:6px; align-items:center; padding:2px 6px 4px; }
   input { flex:1; min-width:0; border:1px solid var(--active); background:transparent; color:var(--fg); border-radius:6px; padding:3px 7px; font:inherit; font-size:12px; outline:none; }
   input:focus { border-color:var(--muted); }
@@ -46,7 +46,7 @@
   .rootedit { display:flex; gap:4px; padding:2px 6px 4px 22px; }
 
   /* granted folder header */
-  .folder { position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:8px; margin:0 0 6px; padding:7px 6px 7px 8px; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+  .folder { position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:8px; padding:3px 6px; background:var(--side); }
   .folder .fic { flex:none; display:inline-flex; color:var(--muted); }
   .folder .fic svg { width:15px; height:15px; }
   .folder .ftext { flex:1; min-width:0; line-height:1.25; }
@@ -170,7 +170,7 @@
     const { path: root } = await aa('fs.root');
     renderFolder(root);
     const g = el('div', 'group');
-    g.appendChild(head('local', root ? `<b>${escHtml(basename(root))}</b>` : 'no folder yet', []));
+    g.appendChild(head('local', root ? '' : 'no folder yet', []));
     g.firstChild.title = root ? `On this device: ${root}` : 'On this device';
     if (!SRC.local.collapsed) {
       if (!root) {
@@ -198,11 +198,11 @@
          ['✎', 'Change the cloud folder', () => { editingRoot = true; SRC.cloud.collapsed = false; render(); }]]
       : [];
     const wsHtml = info.workspace ? `<span class="nw">AgentArea ·</span> <b>${escHtml(ws)}</b>` : 'AgentArea';
-    g.appendChild(head('cloud', `${wsHtml} <span class="nw">/ ${escHtml(root)}</span>`, actions));
+    g.appendChild(head('cloud', info.root ? `${wsHtml} <span class="nw">/ ${escHtml(root)}</span>` : wsHtml, actions));
     g.firstChild.title = `AgentArea workspace files under ${root}`;
     if (!SRC.cloud.collapsed) {
       if (!info.connected) {
-        g.appendChild(muted('Sign in to see cloud pages'));
+        g.appendChild(muted('Not signed in'));
       } else if (editingRoot) {
         const f = el('form', 'rootedit', '<input placeholder="wiki/ (empty = whole library)"><button>Save</button>');
         const input = f.querySelector('input');

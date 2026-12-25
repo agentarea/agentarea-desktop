@@ -57,6 +57,12 @@ export function ThreadFolder({ session, children }: { session: Session; children
 
 export const useThreadFolder = () => useContext(FolderContext);
 
+/** Text from someone else (a shared session): its links and paths are shown, and open nothing here. */
+export const LinksOff = createContext(false);
+
+/** Where a plain click on a web link goes instead of the system browser: the browser of the thread's task. */
+export const LinkOpener = createContext<((url: string) => void) | null>(null);
+
 export interface LocalRef {
   path: string;
   line?: string;
@@ -133,14 +139,14 @@ export function fileIcon(path: string): LucideIcon {
   return EXT_ICONS.find(([re]) => re.test(path))?.[1] ?? File;
 }
 
-/** Open a local file with its default app; ⌘ (or `reveal`) shows it in Finder instead. */
+/** Open a local file in the user's app for its kind; ⌘ (or `reveal`) shows it in Finder instead, as does Rust for folders and for what could run (open_local.rs). */
 export async function openLocal(path: string, reveal = false) {
   try {
-    const opener = await import('@tauri-apps/plugin-opener');
-    if (reveal) await opener.revealItemInDir(path);
-    else await opener.openPath(path).catch(() => opener.revealItemInDir(path));
-  } catch {
-    // not in the Tauri window (browser dev) or the file is gone
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('open_local', { path, reveal });
+  } catch (e) {
+    // The file is gone, or this isn't the app's window.
+    console.warn('not opened:', e);
   }
 }
 
@@ -156,6 +162,7 @@ export async function openExternal(url: string) {
 /** A local file reference, Codex style: icon + name, click to open, ⌘-click to reveal. */
 export function FileChip({ file, label, className }: { file: LocalRef; label?: ReactNode; className?: string }) {
   const Icon = fileIcon(file.path);
+  if (useContext(LinksOff)) return <code className={cn('font-mono text-[0.92em] break-all text-foreground', className)}>{file.path}</code>;
   const click = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -165,7 +172,7 @@ export function FileChip({ file, label, className }: { file: LocalRef; label?: R
     <a
       href={`file://${file.path}`}
       onClick={click}
-      title={`${file.path}${file.line ? `:${file.line}` : ''}\nClick to open · ⌘-click to reveal in Finder`}
+      title={`${file.path}${file.line ? `:${file.line}` : ''}\nClick to open · ⌘-click to show in its folder`}
       className={cn(
         'inline-flex max-w-full items-baseline gap-1 rounded-md bg-muted px-1.5 py-px align-baseline text-[0.92em] font-medium text-foreground no-underline transition-colors hover:bg-accent',
         className,

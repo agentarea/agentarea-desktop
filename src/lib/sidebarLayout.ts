@@ -10,6 +10,7 @@ import { create } from 'zustand';
 const ORDER_KEY = 'aa.sidebarOrder';
 const COLLAPSED_KEY = 'aa.sidebarCollapsed';
 const HIDDEN_KEY = 'aa.sidebarHidden';
+const TREE_MOVED_KEY = 'aa.contextPanel.treeMoved';
 const HEIGHTS_KEY = 'aa.sidebarPanelHeights';
 /** the old bottom plugin sections' collapsed state, migrated once */
 const LEGACY_PLUGIN_SECTIONS_KEY = 'aa.pluginSections';
@@ -83,7 +84,7 @@ interface SidebarLayout {
   /** every section id ever placed, including ones not shown right now */
   order: string[];
   collapsed: Record<string, boolean>;
-  /** plugin sections taken out of the sidebar (shown again from the Apps screen) */
+  /** plugin sections taken out of the sidebar (shown again from the Catalog) */
   hidden: string[];
   heights: Record<string, number>;
   drag: SidebarDrag | null;
@@ -96,10 +97,24 @@ interface SidebarLayout {
   setDrag: (drag: SidebarDrag | null) => void;
 }
 
+/** The Context plugin's tree lived in a thread's panel for a while, taken out of the sidebar there: bring it back once. */
+function initialHidden(): string[] {
+  const hidden = read<string[]>(HIDDEN_KEY, []);
+  try {
+    if (!localStorage.getItem(TREE_MOVED_KEY)) return hidden;
+    localStorage.removeItem(TREE_MOVED_KEY);
+  } catch {
+    return hidden;
+  }
+  const back = hidden.filter((id) => id !== pluginSection('llm-wiki'));
+  write(HIDDEN_KEY, back);
+  return back;
+}
+
 export const useSidebarLayout = create<SidebarLayout>((set, get) => ({
   order: read<string[]>(ORDER_KEY, []),
   collapsed: initialCollapsed(),
-  hidden: read<string[]>(HIDDEN_KEY, []),
+  hidden: initialHidden(),
   heights: read<Record<string, number>>(HEIGHTS_KEY, {}),
   drag: null,
 

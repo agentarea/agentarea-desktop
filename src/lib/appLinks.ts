@@ -138,6 +138,7 @@ export function linkedAppRef(source: AppRef, link: AppLink, tools: readonly unkn
     requiresInput: (tool.inputSchema?.required ?? []).length > 0,
     serverId: source.serverId,
     instanceId: source.instanceId,
+    workspaceId: source.workspaceId,
     args,
   };
 }

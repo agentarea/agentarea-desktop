@@ -103,7 +103,7 @@ const LUCIDE: Record<string, LucideIcon> = {
 /**
  * A plugin's glyph in the app's own style: a lucide line icon, or the plugin's
  * SVG as a CSS mask filled with currentColor (so it follows the theme and never
- * runs as a document). Without either, the coloured initials badge.
+ * runs as a document). Without either, the initials badge.
  * `className` sizes and colours it like any lucide icon.
  */
 export function PluginIcon({ plugin, className }: { plugin: Pick<Plugin, 'id' | 'title' | 'icon'>; className?: string }) {
@@ -115,5 +115,5 @@ export function PluginIcon({ plugin, className }: { plugin: Pick<Plugin, 'id' | 
   }
   const Icon = icon ? LUCIDE[icon] : undefined;
   if (Icon) return <Icon aria-hidden className={cn('size-4 shrink-0', className)} />;
-  return <EntityIcon name={plugin.title} seed={plugin.id} className={cn(className, 'rounded-[4px] text-[6.5px] text-white')} />;
+  return <EntityIcon name={plugin.title} seed={plugin.id} className={cn(className, 'rounded-sm text-[6.5px]')} />;
 }

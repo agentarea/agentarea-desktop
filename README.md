@@ -4,7 +4,7 @@ Thin desktop client for AgentArea — a governed agent endpoint that employees r
 on their machines. Built on **Tauri 2 (Rust core) + React + Tailwind v4**.
 
 The visual language is intentionally close to [Orca](https://github.com/stablyai/orca)
-(MIT) — same Tailwind v4 + shadcn "new-york" neutral theme and Geist font — because
+(MIT) — same Tailwind v4 + shadcn "new-york" neutral theme, with AgentArea's colours and the Inter font — because
 we liked their design. We did **not** fork Orca: it's an Electron coding tool welded
 to git/worktrees, whereas we need a light, governed, non-coding client. We borrow the
 look (and may later borrow specific modules like the terminal view) rather than the shell.
@@ -37,8 +37,8 @@ speaking the CLI's own protocol over stdio:
   per turn on stdin; permission prompts come back over the same pipe
   (`--permission-prompt-tool stdio`), Stop is an `interrupt` control request.
 
-Text streams as it is generated, and a running turn can be stopped. The
-approval policy matches Codex's default "Auto": reads, edits inside the
+Text streams as it is generated, and a running turn can be stopped. By default
+the approval policy matches Codex's "Auto": reads, edits inside the
 thread's folder and shell commands inside the OS sandbox (writes confined to
 the folder, no network) run without asking; stepping outside the sandbox,
 edits elsewhere and other tools ask. Asks show up as Allow / Deny cards in the
@@ -47,10 +47,90 @@ pre-approved — they are governed on the platform side. A process that dies is
 restarted (resuming its session) on the next turn; idle ones are reaped after
 30 minutes; all of them exit with the app.
 
+**Access modes.** Each local thread has a mode, picked next to the model. A
+change applies from the next turn (the process restarts and resumes). Rust maps
+it to flags where the process is started (`Access` in `runners.rs`) and refuses
+any other value.
+
+| Mode | Claude Code | Codex |
+|---|---|---|
+| Ask | `--permission-mode default`, `ask` rules for commands and edits, sandboxed Bash not auto-allowed | `approvalPolicy: untrusted`, `workspace-write`, approvals answered by the user, the folder's own `.codex` not loaded |
+| Auto (default) | `--permission-mode acceptEdits`, sandboxed Bash auto-allowed | `approvalPolicy: on-request`, `workspace-write` |
+| Full access | `--dangerously-skip-permissions`, sandbox off | `approvalPolicy: never`, `danger-full-access` |
+
+In Ask, Codex still runs the read-only commands it knows (`ls`, `cat`) without
+asking: it has no stricter policy. Secrets and plugin tools ask in this mode;
+reading data sources and AgentArea tools (governed by the platform) do not. "Allow for this session" is not offered.
+Full access has to be confirmed, covers that one thread, stays marked in the
+composer, and is never what a new thread starts with; plugins can't write to
+such a thread. `cap_access` is the place for an organization's limit; the
+platform has no such setting yet, so nothing is capped today.
+
+**While the agent works.** Messages sent during a turn are queued above the
+composer and go out one by one as turns end. After a stop, an error or a cloud
+task that needs you the queue waits: "Send queued" continues it, and a new
+message goes out alone. Images pasted into a local thread are saved in the
+thread's own folder (`~/AgentArea/<id>`) and attached. When the app is in the
+background, a system notification tells you about an approval, a finished reply
+or a failed turn (`src/lib/notify.ts`).
+
+**Connecting apps.** "Connect an app…" in the composer's Connectors menu adds a
+connector to the workspace: sign in in the browser or enter its keys, and it is
+switched on in the thread. MCP servers are set up in the web app, which it opens.
+
+**Catalog.** Everything agents can be given, in sections: Bundles (ready-made
+agents with their skills and connectors), Connectors, Skills and Plugins. "All"
+is an overview with what is installed first; "Installed" narrows any section to
+it. A card opens its details with the one thing to do: connect, install, add to
+the workspace, use in a new thread. Signed in, the platform pages and searches
+the catalog (`/registries/catalog/browse`); signed out or offline, the same
+published files are read directly (`src/lib/catalog.ts`), and signing in is
+asked for only by an action.
+
+**Back and Forward.** Beside the sidebar toggle, ⌘[ / ⌘] (Alt+arrows elsewhere) or
+a mouse's side buttons. One history for the app, in memory (`src/lib/history.ts`,
+its pure part in `historyStack.ts`): the view, what is open in it, the workspace,
+the panes and the scroll. A view keeps what is open in it there: `usePlaceIn` reads
+it, `goTo` is the user's click and records a step, `stayAt` doesn't; other ways of
+getting somewhere go through `navigate`. Text typed and not sent outlives its view
+with `useKept` (`src/lib/kept.ts`).
+
+**Inbox.** One for every workspace: with several it sits on top of the rail, with
+one in the sidebar. "Waiting for you" holds what an agent can't go on without:
+local approvals and unanswered questions (`src/lib/inbox.ts`), and from
+`/v1/me/inbox` tasks waiting for an approval, an answer or a higher limit,
+blocked ones, and connector calls held for approval. A chosen item opens at the
+side (`InboxDetail`): its conversation is read, answered and followed there, and
+the open workspace stays as it is. A task without a thread here gets one that is
+saved, in its own workspace, only once you write in it (`openBeside`, `peek` in
+`src/store.ts`). Answers go to the task's `/input` (`src/lib/cloud.ts`); forms
+and secrets open in the web app. "Open in workspace" goes to the thread itself.
+"Working" lists your running tasks of every workspace (`/v1/me/tasks`) and local
+threads at work (`src/lib/working.ts`). The command field (⌘K) starts a task with
+any agent of any workspace, or Claude or Codex here with a chosen model and folder.
+Its menu (`src/components/AgentPicker.tsx`) switches between Local and Cloud, with
+CLIs or workspaces on the left; typing searches both. The last choice is kept.
+Events are kept per workspace (`feeds` in `src/lib/events.ts`).
+Local threads of other workspaces stay in memory (`away` in `src/store.ts`) while
+their agent works or needs the user. A cloud thread catches up with its task's
+log each time it is opened.
+
+**Files.** The sidebar's Files screen shows the workspace files every agent can
+read (`agentarea_data`) as a tree with a search, the open file beside it, and
+puts one into a thread. The
+Context panel on the right is only about the open thread.
+
 The AgentArea MCP endpoint reaches the CLI through a local proxy
 (`/proxy/agentarea/<secret>` on the app's loopback server) that adds the
 app's current access token to every request, so hours-long processes never
 hold a token that expires; the CLI only sees a per-thread secret.
+
+**Events.** The inbox also lists open events of every workspace's streams
+(`src/lib/events.ts`): alerts by default, or the streams you choose. Repeats of
+one alert are one row, and a resolved one leaves the list. "Look into it"
+starts a local agent on one event or on all of a stream's, in a folder asked for
+once per stream. The thread asks before it acts, because event data comes from
+outside.
 
 **Workspaces and inbox.** A Slack-style rail switches between AgentArea
 workspaces (orgs). The inbox merges the workspace's `/v1/inbox` (approvals,
@@ -58,14 +138,25 @@ escalations, questions from cloud agents) with local threads that need you:
 pending approvals and replies you haven't read.
 
 A thread keeps its runner once the first message is sent (the next turn resumes
-that runner's own session). Threads live in `localStorage` for now.
+that runner's own session).
+
+**Storage and search.** Threads and messages are in SQLite, `threads.db` in the
+app data folder (mode 0600), kept per deployment and workspace
+(`src-tauri/src/threads_db.rs`, `src/lib/threads.ts`). Only changed rows are
+written: within 400 ms, and at once when a turn ends or the window closes.
+Streamed text is saved when it lands as a message. Vault values are replaced
+with `[secret:NAME]` before writing. Threads from `localStorage` are imported
+once per workspace, which counts only after the rows were read back and match;
+the old copy stays as a backup. If the file can't be read, the sidebar says so
+and nothing is written. The sidebar's search covers titles and message text
+(FTS5; every word matches as a prefix), not tool calls.
 
 **Views.** One pane, or up to four split like Claude desktop: drag a thread,
-an app's sidebar entry or an app card from the Apps screen onto the main area
+an app's sidebar entry or a plugin's card from the Catalog onto the main area
 and drop it on a side of a pane (a plain click still opens it full-page).
 Panes hold threads and apps side by side; drag a
 pane's header to move it, drag a divider to resize (double-click resets).
-⌘1–⌘4 focuses a pane, ⌘[ / ⌘] steps between panes, ⌘Enter zooms one, ⌘W
+⌘1–⌘4 focuses a pane, ⌘⇧[ / ⌘⇧] steps between panes, ⌘Enter zooms one, ⌘W
 closes it, ⌘\\ splits with a new thread, ⌘T opens a new thread, ⌃1–⌃9
 switches workspace. **Groups:** with two or more panes open, "Save group" (⌘S)
 names the split; it appears under Groups in the sidebar and a click restores
@@ -80,12 +171,12 @@ the file (⌘-click reveals it in Finder); file edits show as "Created / Edited
 file +N −M" rows with an inline diff; other tool calls expand to show input and
 result.
 
-**Apps.** Anything with a UI is an app, whatever it is built from. The sidebar
-only launches them: one **Apps** entry (with a count when something needs
-review) and an entry per app shown in the sidebar; a click opens the app
-full-width or, dragged, in a pane. The **Apps** screen is the catalog: a card
+**Plugins.** Anything with a UI is an app, whatever it is built from. The sidebar
+only launches them: an entry per app shown in the sidebar (the Catalog's own
+entry has a count when something needs review); a click opens the app
+full-width or, dragged, in a pane. The Catalog's **Plugins** section has a card
 per app with its source ("This device" or "Workspace"), an on/off switch where
-the app can be turned off, "Show in sidebar" and Open, filtered by All / This
+the app can be turned off, "Show in sidebar" and Open, filtered by This
 device / Workspace. Backends waiting for review and servers that failed sit in
 a "Needs review" group on top. Each app has a details page (permissions,
 backend and its Review and allow flow, errors, the server it runs on, remove /
@@ -94,10 +185,11 @@ turn off). An app comes from one of three places:
 - **MCP servers on this device**, run as stdio children
   (`src-tauri/src/local_mcp.rs`); no sign-in needed. What is installed is data
   in `~/AgentArea/mcp/servers.json` (seeded with two examples: system monitor
-  and budget allocator). Installed servers start when the Apps screen opens;
+  and budget allocator). Installed servers start when the Plugins section opens;
   tools whose `_meta.ui.resourceUri` is a `ui://` resource are apps. Servers
   with no such tool are not apps: they are listed apart under "Tools for
-  agents". **Add app** installs from a bundled Recommended list, the public MCP
+  agents". The bundled examples are listed below them;
+  **Add plugin** installs one of those, or from the public MCP
   registry (npm → `npx -y`, PyPI → `uvx`; remote-only servers aren't
   installable yet), your own `/v0/servers` registry, or a manual command.
 - **The AgentArea workspace** — its MCP Apps (`/v1/mcp-apps/`), shown once
@@ -111,7 +203,13 @@ from the `aa-sandbox://` scheme, a separate origin from the main window).
 `plugin.json` + an HTML entry, served from `aa-plugin://` into a sandboxed
 iframe. A postMessage bridge gives it `threads.list` / `threads.send` /
 `threads.create`. An agent can write one; an example `threads-board` is seeded
-on first use. It can be turned off (state in `~/AgentArea/plugins-state.json`);
+on first use. A message `threads.send` puts into a thread of Claude or Codex
+gets a first line naming the plugin, and an invisible character after `@` and
+after `$` before a word: it can't attach files with `@path`, call a skill with
+`$name` or run a `/command`. Name files by their path instead. From then on
+that thread can read its folder and the connected data; for the user's other
+files it has to ask, unless it has Full access. Cloud threads get the
+text as it is. A plugin can be turned off (state in `~/AgentArea/plugins-state.json`);
 a turned-off app is not served at all. An optional `sidebar` page shows inline
 under its sidebar entry. Remove it by deleting its folder.
 
@@ -199,11 +297,13 @@ cargo test -- --ignored e2e_ --nocapture   # against the real claude / codex CLI
 Dev builds are ad-hoc signed, so macOS forgets Keychain and privacy grants on
 every rebuild. Run `scripts/dev-signing-setup.sh` once: it creates a local
 self-signed code-signing identity, and a cargo runner (`scripts/dev-run.sh`)
-signs each dev build with it so the grants stick.
+signs each dev build with it so the grants stick. The runner also starts the app
+from a small bundle, `target/debug/AgentArea Dev.app`: without one macOS gives it
+no name, no icon and no notifications that can be clicked or answered.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Third-party notices (Orca theme, Geist
+Apache-2.0 — see [LICENSE](LICENSE). Third-party notices (Orca theme, Inter
 font) are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Layout
@@ -215,16 +315,19 @@ src/
   data.ts              # session types + offline mock catalog
   lib/api.ts           # AgentArea REST: catalog + per-session client
   lib/local.ts         # thread processes: run/approve/stop + claude/codex event parsing
+  lib/threads.ts       # threads on disk: load/import, write what changed, search
   lib/vault.ts         # vault secrets: list/create/update/delete (no reads of values)
   lib/localMcp.ts      # local MCP servers: install/start, tools/list → apps
   lib/registry.ts      # Recommended list + MCP registry search → servers.json specs
   lib/cloud.ts         # delegate a thread to a cloud agent (tasks + SSE)
   lib/cloudFiles.ts    # workspace files (/v1/files) for "cloud" plugins
   lib/cloudPaths.ts    # pure path checks + one-level views of the flat file list
+  lib/fileTree.ts      # the flat file list as a tree, and its rows on screen
   lib/utils.ts         # cn()
   styles.css           # Orca-derived Tailwind v4 theme tokens (light/dark)
 src-tauri/             # Rust core: OAuth loopback, runners (persistent CLI
-                       # processes), local MCP runtime,
+                       # processes), threads database (threads_db.rs), local
+                       # MCP runtime,
                        # vault (keychain) + secrets MCP server, data MCP
                        # server (data_mcp.rs: local + cloud data sources),
                        # AgentArea MCP proxy (secrets_mcp.rs), plugin

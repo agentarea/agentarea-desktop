@@ -1,15 +1,17 @@
 import { Fragment, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import { ArrowUp, Plus, Puzzle, Square, X } from 'lucide-react';
+import { AgentMark } from '@/components/AgentMark';
+import { StatusIndicator } from '@/components/ui/status-indicator';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store';
 import type { Session } from '@/data';
-import { RunnerBadge } from '@/assets/icons';
 import {
   contentId,
   leaves,
   MAX_PANES,
   thread,
   threadIds,
+  threadOf,
   usePanes,
   zoneAt,
   type DropTarget,
@@ -29,8 +31,15 @@ import { PluginFrame } from './PluginFrame';
 import { basename } from './format';
 import { ThreadFolder } from './FileChip';
 import { ApprovalCard, DraftRow, groupMessages, MessageRow, ToolGroup } from './MessageView';
-import { AttachmentChips, Composer } from './Composer';
-import { ContextPanel, ContextToggle, useContextPanel } from './ContextPanel';
+import { ThreadConnections } from './ToolMark';
+import { AccessChip, AttachmentChips, Composer, QueuedMessages, usePasteImages } from './Composer';
+import { navigate } from '@/lib/history';
+import { SPLIT } from '@/lib/sidePanel';
+import { useKept } from '@/lib/kept';
+import { ShareButton } from './ShareDialog';
+import { PanelHolder } from './panelHolder';
+import { PanelToggle, SidePanelDock } from './SidePanel';
+import { BrowserLinks, BrowserOffer } from './TaskBrowser';
 import { DropOverlay } from './DropZone';
 
 // Enough context to reply well from a pane, without rendering a whole thread's history.
@@ -40,7 +49,7 @@ export const DRAG_THRESHOLD = 4;
 /** narrowest a pane gets when resizing, in pixels */
 const MIN_PANE = 220;
 
-/* ── Dragging a thread, app or plugin page (sidebar, Apps screen, pane header) onto the panes ───── */
+/* ── Dragging a thread, app or plugin page (sidebar, Catalog, pane header) onto the panes ───── */
 
 /** Where an item dragged to (x, y) would land, if anywhere. */
 export function targetAt(item: PaneContent, x: number, y: number): DropTarget | null {
@@ -136,11 +145,12 @@ export function useContentTitle(item: PaneContent | null): string {
 /** The small glyph a pane's content goes by: its runner, the app's logo, or a plugin's piece. */
 export function ContentIcon({ item }: { item: PaneContent }) {
   const runner = useAppStore((s) => (item.kind === 'thread' ? s.sessions.find((x) => x.id === item.id)?.runner : undefined));
+  const agent = useAppStore((s) => (item.kind === 'thread' ? s.sessions.find((x) => x.id === item.id)?.agent : undefined));
   const plugin = usePlugins((s) => (item.kind === 'plugin' ? s.plugins.find((p) => p.id === item.id) : undefined));
   if (item.kind === 'app')
     return <EntityIcon name={item.app.title} icons={item.app.icons} seed={item.app.seed} className="size-3.5 shrink-0 rounded-[4px] text-[6px]" />;
   if (item.kind === 'plugin') return plugin ? <PluginIcon plugin={plugin} className="size-3.5 text-muted-foreground" /> : <Puzzle className="size-3.5 shrink-0 text-muted-foreground" />;
-  return runner ? <RunnerBadge runner={runner} className="size-3.5 shrink-0 text-muted-foreground" /> : null;
+  return runner ? <AgentMark runner={runner} agentId={agent?.id} name={agent?.name} size={14} className="text-muted-foreground" /> : null;
 }
 
 /**
@@ -171,7 +181,7 @@ export function DragLayer() {
         />
       )}
       <div
-        className="pointer-events-none fixed z-50 flex max-w-[240px] items-center gap-1.5 rounded-lg border border-border bg-popover/95 px-2.5 py-1.5 text-[12px] font-medium text-foreground shadow-[0_6px_20px_rgba(0,0,0,0.12)] backdrop-blur-sm"
+        className="pointer-events-none fixed z-50 flex max-w-[240px] items-center gap-1.5 rounded-lg border border-border bg-popover/95 px-2.5 py-1.5 text-caption font-medium text-foreground shadow-[0_6px_20px_rgba(0,0,0,0.12)] backdrop-blur-sm"
         // Near the right edge the ghost flips to the cursor's left so it stays in view.
         style={
           drag.x > window.innerWidth - 260
@@ -195,6 +205,12 @@ export function SplitView({ overId }: { overId: string | null }) {
   const one = tree.kind === 'leaf' ? tree : maximized ? leaves(tree).find((l) => l.key === maximized) : undefined;
   const c = one?.content;
   const session = useAppStore((s) => (c?.kind === 'thread' ? s.sessions.find((x) => x.id === c.id) : undefined));
+
+  // In a split the side panel belongs to the thread in use: the last one, while an app has the focus.
+  const focusedId = usePanes((s) => threadIds(s.tree).find((id) => leaves(s.tree).some((l) => l.key === s.focusedKey && threadOf(l) === id)));
+  const lastId = useRef(focusedId);
+  if (focusedId) lastId.current = focusedId;
+  const beside = useAppStore((s) => (lastId.current && threadIds(tree).includes(lastId.current) ? s.sessions.find((x) => x.id === lastId.current) : undefined));
 
   // A click into an app's or plugin's iframe never reaches this document;
   // the window losing focus to it is the only sign — focus that pane.
@@ -228,9 +244,13 @@ export function SplitView({ overId }: { overId: string | null }) {
     );
 
   return (
-    <div className="flex min-h-0 flex-1 px-3 pb-3">
-      <NodeView node={tree} path={[]} overId={overId} />
-    </div>
+    <PanelHolder value={SPLIT}>
+      <SidePanelDock session={beside}>
+        <div className="flex min-h-0 flex-1 px-3 pb-3">
+          <NodeView node={tree} path={[]} overId={overId} />
+        </div>
+      </SidePanelDock>
+    </PanelHolder>
   );
 }
 
@@ -387,10 +407,10 @@ function Dangling({ leaf, text }: { leaf: Leaf; text: string }) {
   };
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
-      <span className="text-[13px] text-muted-foreground">{text}</span>
+      <span className="text-compact text-muted-foreground">{text}</span>
       <button
         onClick={remove}
-        className="rounded-md border border-border px-2.5 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="rounded-md border border-border px-2.5 py-1 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         Remove
       </button>
@@ -414,7 +434,7 @@ function PaneHeader({ leaf, title, children }: { leaf: Leaf; title: string; chil
       className="@container flex h-9 shrink-0 cursor-grab items-center gap-2 border-b border-border pr-1.5 pl-3 select-none"
     >
       {leaf.content && <ContentIcon item={leaf.content} />}
-      <span className="min-w-0 truncate text-[12.5px] font-medium text-foreground/90">{title}</span>
+      <span className="min-w-0 truncate text-compact font-medium text-foreground/90">{title}</span>
       {children}
       <button
         onClick={() => close(leaf.key)}
@@ -436,15 +456,15 @@ function AppPane({ leaf, app, full }: { leaf: Leaf; app: AppRef; full?: boolean 
   );
   if (missing) return <Dangling leaf={leaf} text="App no longer installed" />;
   // Views the app opens through app links go in the pane to its right.
-  const openLinked = (linked: AppRef) => usePanes.getState().openLinked(leaf.key, linked);
+  const openLinked = (linked: AppRef) => navigate(() => usePanes.getState().openLinked(leaf.key, linked));
   if (full) return <AppView key={app.key} app={app} onOpenLinked={openLinked} />;
   return (
     <>
       <PaneHeader leaf={leaf} title={app.title}>
         <span className="flex-1" />
-        <span className="shrink-0 rounded-full border border-border px-1.5 py-px text-[10px] text-muted-foreground">
-          {app.kind === 'local' ? 'Local' : 'Cloud'}
-        </span>
+        {app.kind !== 'local' && (
+          <span className="shrink-0 rounded-full border border-border px-1.5 py-px text-meta text-muted-foreground">Cloud</span>
+        )}
       </PaneHeader>
       <AppView key={app.key} app={app} chrome={false} onOpenLinked={openLinked} />
     </>
@@ -478,7 +498,7 @@ function EmptyPane({ leaf }: { leaf: Leaf }) {
         className="flex flex-col items-center gap-2 rounded-xl px-6 py-4 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
       >
         <Plus className="size-5" />
-        <span className="text-[13px] font-medium">New thread</span>
+        <span className="text-compact font-medium">New thread</span>
       </button>
       <button
         onClick={() => close(leaf.key)}
@@ -506,50 +526,44 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
   const recent = session.messages.slice(-TILE_TRANSCRIPT_SIZE);
   const fresh = session.messages.length === 0;
   const folderLabel = session.runner === 'cloud' ? null : session.cwd ? basename(session.cwd) : null;
-  const [ctx, setCtx] = useState(false);
 
   return (
     <>
-      {ctx && <ContextPanel session={session} onClose={() => setCtx(false)} className="absolute top-9 right-0 bottom-0 z-20 shadow-[-8px_0_24px_rgba(0,0,0,0.08)]" />}
       <PaneHeader leaf={leaf} title={session.title}>
         {folderLabel && (
-          <span className="hidden min-w-0 shrink-[2] truncate text-[11px] text-muted-foreground-subtle @md:inline">{folderLabel}</span>
+          <span className="hidden min-w-0 shrink-[2] truncate text-meta text-muted-foreground-subtle @md:inline">{folderLabel}</span>
         )}
         <span className="flex-1" />
         {approvals?.length ? (
-          <span className="shrink-0 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
-            Needs approval
-          </span>
+          <StatusIndicator kind="attention">Needs action</StatusIndicator>
         ) : running ? (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-            <span className="size-1.5 animate-pulse rounded-full bg-chart-2" />
-            Running
-          </span>
+          <StatusIndicator kind="running">Running</StatusIndicator>
         ) : needsReply ? (
-          <span className="shrink-0 rounded-full bg-status-success-background px-1.5 py-0.5 text-[10px] font-medium text-status-success">
-            Needs reply
-          </span>
+          <StatusIndicator kind="done">Replied</StatusIndicator>
         ) : null}
-        <ContextToggle session={session} open={ctx} onToggle={() => setCtx((v) => !v)} className="h-6 shrink-0 px-1.5" />
+        <ShareButton session={session} iconOnly className="h-6 px-1.5" />
+        <PanelToggle session={session} small />
       </PaneHeader>
 
       {fresh ? (
         // A new thread gets the full composer: runner, folder and tools are picked here.
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto scrollbar-sleek px-4 pb-8">
-          <h2 className="mb-4 text-[17px] font-semibold tracking-tight text-foreground">What should we work on?</h2>
+          <h2 className="mb-4 text-section text-foreground">What should we work on?</h2>
           <div className="w-full max-w-[560px]">
             <Composer session={session} autoFocus={focused} />
           </div>
         </div>
       ) : (
-        <>
-          <div className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek px-3.5 py-2.5">
+        <BrowserLinks session={session}>
+          <div data-scroll={`thread:${session.id}`} data-scroll-end="" className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek px-3.5 py-2.5">
             <div className="flex flex-col gap-2.5">
               <ThreadFolder session={session}>
-                {groupMessages(recent).map((g) =>
-                  Array.isArray(g) ? <ToolGroup key={g[0].id} tools={g} dense /> : <MessageRow key={g.id} message={g} dense />,
-                )}
-                {streaming && <DraftRow text={streaming} dense />}
+                <ThreadConnections session={session}>
+                  {groupMessages(recent).map((g) =>
+                    Array.isArray(g) ? <ToolGroup key={g[0].id} tools={g} dense /> : <MessageRow key={g.id} message={g} dense />,
+                  )}
+                  {streaming && <DraftRow text={streaming} dense />}
+                </ThreadConnections>
               </ThreadFolder>
               {approvals?.map((a) => <ApprovalCard key={a.id} approval={a} dense />)}
               <div ref={bottomRef} />
@@ -557,25 +571,33 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
           </div>
 
           <div className="shrink-0 border-t border-border p-2">
+            <BrowserOffer session={session} />
+            <QueuedMessages session={session} />
             <AttachmentChips session={session} />
+            {session.runner !== 'cloud' && session.access === 'full' && (
+              <div className="mb-1.5 flex">
+                <AccessChip session={session} />
+              </div>
+            )}
             <TileComposer session={session} />
           </div>
-        </>
+        </BrowserLinks>
       )}
     </>
   );
 }
 
-function TileComposer({ session }: { session: Session }) {
+export function TileComposer({ session, placeholder = 'Reply…' }: { session: Session; placeholder?: string }) {
   const running = useAppStore((s) => !!s.running[session.id]);
   const send = useAppStore((s) => s.send);
   const stop = useAppStore((s) => s.stop);
-  const [draft, setDraft] = useState('');
-  const canStop = running && session.runner !== 'cloud';
+  const [draft, setDraft] = useKept(`reply:${session.id}`, '');
+  const canStop = running && session.runner !== 'cloud' && !draft.trim();
+  const onPaste = usePasteImages(session);
 
   const submit = () => {
     const text = draft.trim();
-    if (!text || running) return;
+    if (!text) return;
     setDraft('');
     void send(session.id, text);
   };
@@ -584,12 +606,12 @@ function TileComposer({ session }: { session: Session }) {
     <div
       className={cn(
         'flex items-end gap-1.5 rounded-xl border border-border bg-background px-2.5 py-1.5 transition-colors focus-within:border-muted-foreground/30',
-        running && 'opacity-70',
       )}
     >
       <textarea
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
+        onPaste={onPaste}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
@@ -597,24 +619,23 @@ function TileComposer({ session }: { session: Session }) {
           }
         }}
         rows={1}
-        disabled={running}
-        placeholder={running ? 'Working…' : 'Reply…'}
-        className="max-h-20 min-h-6 w-full resize-none bg-transparent py-0.5 text-[12.5px] outline-none field-sizing-content placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        placeholder={running ? 'Queue a message…' : placeholder}
+        className="max-h-20 min-h-6 w-full resize-none bg-transparent py-0.5 text-compact outline-none field-sizing-content placeholder:text-muted-foreground disabled:cursor-not-allowed"
       />
       {canStop ? (
         <button
           onClick={() => void stop(session.id)}
           aria-label="Stop"
-          className="mb-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground"
+          className="mb-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground"
         >
           <Square className="size-2.5 fill-current" />
         </button>
       ) : (
         <button
           onClick={submit}
-          disabled={!draft.trim() || running}
-          aria-label="Send"
-          className="mb-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:bg-[#d9d9d9] disabled:opacity-100"
+          disabled={!draft.trim()}
+          aria-label={running ? 'Queue message' : 'Send'}
+          className="mb-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-opacity disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
         >
           <ArrowUp className="size-3.5" />
         </button>
@@ -627,72 +648,85 @@ function TileComposer({ session }: { session: Session }) {
 
 const NO_APPROVALS: never[] = [];
 
-function SessionBody({ session, overId }: { session: Session; overId: string | null }) {
-  const running = useAppStore((s) => !!s.running[session.id]);
+/** A whole thread, scrolled to its end as it grows; `children` come after the last message. */
+export function Conversation({ session, busy, apart, children }: { session: Session; /** works on it elsewhere, not in a turn of this app */ busy?: boolean; /** what waits for approval is shown elsewhere */ apart?: boolean; children?: React.ReactNode }) {
+  const running = useAppStore((s) => !!s.running[session.id]) || !!busy;
   const draft = useAppStore((s) => s.drafts[session.id] ?? '');
   const approvals = useAppStore((s) => s.approvals[session.id] ?? NO_APPROVALS);
   const bottom = useRef<HTMLDivElement>(null);
-  const fresh = session.messages.length === 0;
+  const more = !!children;
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
-  }, [session.messages.length, running, draft.length, approvals.length]);
+  }, [session.messages.length, running, draft.length, approvals.length, more]);
+
+  return (
+    <ScrollArea className="min-h-0 flex-1" viewportProps={{ 'data-scroll': `thread:${session.id}`, 'data-scroll-end': '' } as React.ComponentProps<'div'>}>
+      <div className="mx-auto flex max-w-[720px] flex-col gap-5 px-6 py-6">
+        <ThreadFolder session={session}>
+          <ThreadConnections session={session}>
+            {groupMessages(session.messages).map((g) =>
+              Array.isArray(g) ? <ToolGroup key={g[0].id} tools={g} /> : <MessageRow key={g.id} message={g} />,
+            )}
+            {draft && <DraftRow text={draft} />}
+          </ThreadConnections>
+        </ThreadFolder>
+        {!apart && approvals.map((a) => <ApprovalCard key={a.id} approval={a} />)}
+        {running && !draft && approvals.length === 0 && (
+          <StatusIndicator kind="running" className="text-compact text-muted-foreground">Working…</StatusIndicator>
+        )}
+        {children}
+        <div ref={bottom} />
+      </div>
+    </ScrollArea>
+  );
+}
+
+function SessionBody({ session, overId }: { session: Session; overId: string | null }) {
+  const fresh = session.messages.length === 0;
 
   if (fresh)
     return (
-      <WithContext session={session}>
+      <WithPanel session={session}>
         <div className="relative flex flex-1 flex-col items-center justify-center px-6 pb-24">
-          <h1 className="mb-7 text-[26px] font-semibold tracking-tight text-foreground">What should we work on?</h1>
+          <h1 className="mb-7 text-xl font-bold text-foreground">What should we work on?</h1>
           <div className="w-full max-w-[600px]">
             <Composer session={session} autoFocus />
           </div>
           {overId === session.id && <DropOverlay />}
         </div>
-      </WithContext>
+      </WithPanel>
     );
 
   return (
-    <WithContext session={session}>
+    <WithPanel session={session}>
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto flex max-w-[720px] flex-col gap-5 px-6 py-6">
-          <ThreadFolder session={session}>
-            {groupMessages(session.messages).map((g) =>
-              Array.isArray(g) ? <ToolGroup key={g[0].id} tools={g} /> : <MessageRow key={g.id} message={g} />,
-            )}
-            {draft && <DraftRow text={draft} />}
-          </ThreadFolder>
-          {approvals.map((a) => (
-            <ApprovalCard key={a.id} approval={a} />
-          ))}
-          {running && !draft && approvals.length === 0 && (
-            <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
-              <span className="size-1.5 animate-pulse rounded-full bg-chart-2" />
-              Working…
-            </div>
-          )}
-          <div ref={bottom} />
+      <BrowserLinks session={session}>
+        <Conversation session={session} />
+        <div className="mx-auto w-full max-w-[720px] px-6 pb-5">
+          <BrowserOffer session={session} />
+          <Composer session={session} />
         </div>
-      </ScrollArea>
-      <div className="mx-auto w-full max-w-[720px] px-6 pb-5">
-        <Composer session={session} />
-      </div>
+      </BrowserLinks>
       {overId === session.id && <DropOverlay />}
     </div>
-    </WithContext>
+    </WithPanel>
   );
 }
 
-/** The thread with its Context panel on the right; the toggle sits top-right of the thread. */
-function WithContext({ session, children }: { session: Session; children: React.ReactNode }) {
-  const open = useContextPanel((s) => s.open);
+/** The thread with its panel on the right; the panel's toggle sits top-right of the thread. */
+function WithPanel({ session, children }: { session: Session; children: React.ReactNode }) {
   return (
-    <div className="flex min-h-0 flex-1">
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {children}
-        <ContextToggle session={session} className="absolute top-2 right-3 z-10" />
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <SidePanelDock session={session}>{children}</SidePanelDock>
+      {/* Up in the main header row, level with the traffic lights. */}
+      <div className="@container pointer-events-none absolute inset-x-0 -top-10 z-10 flex justify-end pr-3">
+        {/* Its ground keeps a long title from showing through. */}
+        <div className="pointer-events-auto flex items-center gap-1 bg-background pl-2 @max-[44rem]:[&>button>span]:hidden">
+          <ShareButton session={session} />
+          <PanelToggle session={session} />
+        </div>
       </div>
-      {open && <ContextPanel session={session} />}
     </div>
   );
 }

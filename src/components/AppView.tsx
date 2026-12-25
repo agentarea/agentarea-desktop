@@ -1,18 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Pin, PinOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { EverywherePin } from '@/components/EverywherePin';
+import { ErrorDetails } from '@/components/ErrorDetails';
+import { Button } from '@/components/ui/button';
 import { McpAppFrame } from '@/components/McpAppFrame';
 import { callMcpAppTool, listMcpInstanceTools, readMcpAppResource, type McpAppResource } from '@/lib/api';
 import { linkedAppRef, type AppLink } from '@/lib/appLinks';
 import { listTools, localToolCaller, readLocalAppResource, useLocalMcp } from '@/lib/localMcp';
 import { toCallToolResult, type CallAppTool } from '@/lib/mcp-apps/tool-result';
 import { usePinnedApps, type AppRef } from '@/lib/pinnedApps';
+import { useAppStore } from '@/store';
 
 /** Cloud apps call their tools through the AgentArea API. */
 export const cloudToolCaller =
-  (instanceId: string): CallAppTool =>
+  (instanceId: string, workspaceId?: string): CallAppTool =>
   async (call) => {
-    const r = await callMcpAppTool(instanceId, call);
+    const r = await callMcpAppTool(instanceId, call, workspaceId);
     return toCallToolResult({ content: r.content, structuredContent: r.structured_content, isError: r.is_error });
   };
 
@@ -21,7 +25,7 @@ async function resolveAppLink(source: AppRef, link: AppLink): Promise<AppRef> {
   const tools =
     source.kind === 'local'
       ? (useLocalMcp.getState().tools[source.serverId!] ?? (await listTools(source.serverId!)))
-      : await listMcpInstanceTools(source.instanceId!);
+      : await listMcpInstanceTools(source.instanceId!, source.workspaceId);
   return linkedAppRef(source, link, tools);
 }
 
@@ -44,16 +48,21 @@ export function AppView({
   chrome = true,
   onOpenLinked,
   onClose,
+  inInbox,
 }: {
   app: AppRef;
   chrome?: boolean;
   onOpenLinked?: (linked: AppRef) => void;
   /** shows a close button in the header (the side panel's view) */
   onClose?: () => void;
+  /** beside the inbox: its pin is the one for all workspaces */
+  inInbox?: boolean;
 }) {
   const pinned = usePinnedApps((s) => s.pinned.some((p) => p.key === app.key));
   const toggle = usePinnedApps((s) => s.toggle);
+  const workspace = useAppStore((s) => s.workspaces.find((w) => w.id === app.workspaceId)?.name);
   const [state, setState] = useState<{ key: string; data?: McpAppResource; error?: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [linked, setLinked] = useState<AppRef | null>(null);
   // A linked view brings the arguments its required inputs need.
   const needsInput = app.requiresInput && !app.args;
@@ -84,7 +93,7 @@ export function AppView({
     return () => {
       cancelled = true;
     };
-  }, [app.key, app.resourceUri, needsInput]);
+  }, [app.key, app.resourceUri, needsInput, attempt]);
 
   const current = state?.key === app.key ? state : null;
   const local = app.kind === 'local';
@@ -95,24 +104,28 @@ export function AppView({
         <div className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-2.5">
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-sm font-medium">{app.title}</h2>
-            <p className="truncate text-xs text-muted-foreground">
-              {local ? `On this device · ${app.subtitle}` : `AgentArea · ${app.subtitle}`}
+            <p className="truncate text-caption text-muted-foreground">
+              {[local ? 'On this device' : (workspace ?? 'AgentArea'), app.subtitle].join(' · ')}
             </p>
           </div>
-          <button
-            onClick={() => toggle(app)}
-            className={cn(
-              'flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] transition-colors hover:bg-accent',
-              pinned ? 'text-foreground' : 'text-muted-foreground',
-            )}
-            title={pinned ? 'Unpin from sidebar' : 'Pin to sidebar'}
-          >
-            {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-            {pinned ? 'Pinned' : 'Pin'}
-          </button>
-          <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-            {local ? 'Local' : 'Cloud'}
-          </span>
+          {inInbox ? (
+            <EverywherePin pin={{ kind: 'app', app }} />
+          ) : (
+            <button
+              onClick={() => toggle(app)}
+              className={cn(
+                'flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-caption transition-colors hover:bg-accent',
+                pinned ? 'text-foreground' : 'text-muted-foreground',
+              )}
+              title={pinned ? 'Unpin from sidebar' : 'Pin to sidebar'}
+            >
+              {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+              {pinned ? 'Pinned' : 'Pin'}
+            </button>
+          )}
+          {!local && !inInbox && (
+            <span className="rounded-full border border-border px-2 py-0.5 text-meta text-muted-foreground">Cloud</span>
+          )}
           {onClose && (
             <button
               onClick={onClose}
@@ -133,12 +146,15 @@ export function AppView({
             </Centered>
           ) : current?.error ? (
             <Centered title="The app could not be loaded" error>
-              {current.error}
+              <ErrorDetails text={current.error} />
+              <Button size="xs" variant="outline" className="mt-3" onClick={() => setAttempt((n) => n + 1)}>
+                Try again
+              </Button>
             </Centered>
           ) : current?.data ? (
             <McpAppFrame
               key={current.key}
-              callTool={local ? localToolCaller(app.serverId!) : cloudToolCaller(app.instanceId!)}
+              callTool={local ? localToolCaller(app.serverId!) : cloudToolCaller(app.instanceId!, app.workspaceId)}
               toolName={app.toolName}
               title={app.title}
               resource={current.data}
@@ -164,9 +180,9 @@ export function AppView({
 function Centered({ title, children, error }: { title: string; children?: React.ReactNode; error?: boolean }) {
   return (
     <div className="flex flex-1 items-center justify-center p-6">
-      <div className="max-w-md rounded-2xl border border-border bg-secondary/40 px-6 py-5 text-center">
-        <p className={cn('text-sm font-medium', error && 'text-destructive')}>{title}</p>
-        {children && <p className="mt-1 text-[13px] break-words text-muted-foreground">{children}</p>}
+      <div className="max-w-md rounded-lg border border-border bg-card px-6 py-5 text-center">
+        <p className={cn('text-sm font-medium', error && 'text-status-danger')}>{title}</p>
+        {children && <div className="mt-1 text-compact break-words text-muted-foreground">{children}</div>}
       </div>
     </div>
   );

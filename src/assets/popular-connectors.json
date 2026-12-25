@@ -1,0 +1,122 @@
+[
+  {
+    "name": "GitHub",
+    "description": "Manage repos, issues, and pull requests",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/github.ico"
+  },
+  {
+    "name": "Notion",
+    "description": "Search, update, and power workflows across your Notion workspace",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/notion.png"
+  },
+  {
+    "name": "Slack",
+    "description": "Send messages, create canvases, and fetch Slack data",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/slack.png"
+  },
+  {
+    "name": "Linear",
+    "description": "Manage issues, projects, and team workflows in Linear",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/linear.jpg"
+  },
+  {
+    "name": "Stripe",
+    "description": "Payment processing and financial infrastructure tools",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/stripe.ico"
+  },
+  {
+    "name": "Sentry",
+    "description": "Search, query, and debug application errors",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/sentry.png"
+  },
+  {
+    "name": "Figma",
+    "description": "Pull Figma design context and generate matching code",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/figma.png"
+  },
+  {
+    "name": "Atlassian",
+    "description": "Access Jira & Confluence — issues, pages, and projects",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/atlassian.ico"
+  },
+  {
+    "name": "Cloudflare",
+    "description": "Build and manage Cloudflare apps, DNS, and edge services",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/cloudflare.ico"
+  },
+  {
+    "name": "Supabase",
+    "description": "Manage Postgres databases, auth, and storage",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/supabase.png"
+  },
+  {
+    "name": "Vercel",
+    "description": "Analyze, debug, and manage projects and deployments",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/vercel.png"
+  },
+  {
+    "name": "Canva",
+    "description": "Search, create, autofill, and export Canva designs",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/canva.ico"
+  },
+  {
+    "name": "Airtable",
+    "description": "Bring your structured Airtable data to your AI tools",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/airtable.ico"
+  },
+  {
+    "name": "Box",
+    "description": "Search, edit, and get insights on your Box content",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/box.png"
+  },
+  {
+    "name": "Square",
+    "description": "Search and manage payments, merchants, and transactions",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/square.png"
+  },
+  {
+    "name": "PayPal",
+    "description": "Access the PayPal payments platform",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/paypal.png"
+  },
+  {
+    "name": "Zapier",
+    "description": "Automate workflows across thousands of apps",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/zapier.png"
+  },
+  {
+    "name": "Egnyte",
+    "description": "Securely access and analyze Egnyte content",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/egnyte.png"
+  },
+  {
+    "name": "Heroku",
+    "description": "Deploy, scale, and manage apps on Heroku",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/heroku.jpg"
+  },
+  {
+    "name": "ActiveCampaign",
+    "description": "Automate marketing campaigns and customer journeys",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/activecampaign.png"
+  },
+  {
+    "name": "Ahrefs",
+    "description": "SEO, backlink, and competitor research analytics",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/ahrefs.png"
+  },
+  {
+    "name": "Apollo",
+    "description": "Find buyers, enrich contacts, and book more meetings",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/apollo.png"
+  },
+  {
+    "name": "Attio",
+    "description": "Search, manage, and update your Attio CRM",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/attio.png"
+  },
+  {
+    "name": "Base44",
+    "description": "Build and manage Base44 apps",
+    "icon": "https://agentarea-mcp-registry.s3.amazonaws.com/registry/system/assets/mcp-icons/base44.png"
+  }
+]

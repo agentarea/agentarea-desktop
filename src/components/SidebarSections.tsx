@@ -28,6 +28,7 @@ import {
 import { DRAG_THRESHOLD, swallowClick, targetAt } from './SplitView';
 import { PluginIcon } from './PluginIcon';
 import { PluginFrame } from './PluginFrame';
+import { ROW_RING, RowLink } from './RowLink';
 
 /** the section ids on screen, top to bottom (for Move up / down) */
 export const SectionOrder = createContext<string[]>([]);
@@ -165,7 +166,7 @@ export function SidebarDragLayer() {
       )}
       {!paneDrag && (
         <div
-          className="pointer-events-none fixed z-50 flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-popover/95 px-2.5 py-1.5 text-[12px] font-medium text-foreground shadow-[0_6px_20px_rgba(0,0,0,0.12)] backdrop-blur-sm"
+          className="pointer-events-none fixed z-50 flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-popover/95 px-2.5 py-1.5 text-caption font-medium text-foreground shadow-[0_6px_20px_rgba(0,0,0,0.12)] backdrop-blur-sm"
           style={{ left: drag.x + 14, top: drag.y + 12 }}
         >
           {plugin && <PluginIcon plugin={plugin} className="size-3.5 text-muted-foreground" />}
@@ -215,7 +216,7 @@ function SectionMenu({
           onClick={(e) => e.stopPropagation()}
           aria-label="Section options"
           className={cn(
-            'shrink-0 rounded text-muted-foreground hover:text-foreground data-[state=open]:visible data-[state=open]:text-foreground',
+            'shrink-0 rounded text-muted-foreground hover:text-foreground data-[state=open]:opacity-100 data-[state=open]:text-foreground',
             className,
           )}
         >
@@ -267,10 +268,11 @@ export function SectionHeader({ id, label }: { id: string; label: string }) {
         e.preventDefault();
         setMenu(true);
       }}
-      aria-expanded={!collapsed}
-      className="group/h flex h-6 cursor-default items-center gap-1 rounded-md px-2.5 text-[11px] font-medium text-muted-foreground-subtle select-none hover:text-foreground"
+      className={cn('group/h flex h-6 cursor-default items-center gap-1 rounded-md px-2 text-meta text-muted-foreground select-none hover:text-foreground', ROW_RING)}
     >
-      <span className="truncate">{label}</span>
+      <RowLink role="button" aria-expanded={!collapsed} className="flex-initial">
+        {label}
+      </RowLink>
       <ChevronRight
         className={cn(
           'size-3 shrink-0 transition-transform',
@@ -282,7 +284,7 @@ export function SectionHeader({ id, label }: { id: string; label: string }) {
         open={menu}
         onOpenChange={setMenu}
         collapsible
-        className="invisible ml-auto group-hover/h:visible"
+        className="ml-auto opacity-0 group-hover/h:opacity-100 group-has-[:focus-visible]/h:opacity-100"
       />
     </div>
   );
@@ -310,18 +312,19 @@ export function PluginEntry({ plugin, active }: { plugin: Plugin; active: boolea
         }}
         title={plugin.description ?? plugin.title}
         className={cn(
-          'group flex cursor-default items-center gap-2 rounded-lg px-2.5 py-[6px] text-[13px] transition-colors select-none',
+          'group flex h-8 cursor-default items-center gap-2 rounded-md px-2 text-compact transition-colors select-none',
+          ROW_RING,
           active ? 'bg-sidebar-accent' : 'hover:bg-sidebar-hover',
         )}
       >
-        <PluginIcon plugin={plugin} className="size-[15px] text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate">{plugin.title}</span>
+        <PluginIcon plugin={plugin} className="size-4 text-muted-foreground" />
+        <RowLink>{plugin.title}</RowLink>
         <SectionMenu
           id={id}
           open={menu}
           onOpenChange={setMenu}
           collapsible={!!panel}
-          className="invisible group-hover:visible"
+          className="opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100"
         />
         {panel && (
           <button
@@ -338,8 +341,9 @@ export function PluginEntry({ plugin, active }: { plugin: Plugin; active: boolea
         )}
       </div>
       {panel && !collapsed && (
-        <div className="mt-0.5 mb-1 overflow-hidden rounded-lg border border-sidebar-border bg-sidebar">
-          <div style={{ height }}>
+        <div className="mb-1">
+          {/* The fade says there is more below, instead of a row cut in half. */}
+          <div style={{ height }} className="[mask-image:linear-gradient(to_bottom,black_calc(100%-18px),transparent)]">
             <PluginFrame plugin={plugin} page={panel} className="size-full border-0 bg-sidebar" />
           </div>
           <PanelResizeHandle id={id} height={height} />
@@ -382,11 +386,20 @@ function PanelResizeHandle({ id, height }: { id: string; height: number }) {
       aria-orientation="horizontal"
       aria-label="Resize panel"
       title="Drag to resize · double-click to reset"
+      tabIndex={0}
+      aria-valuenow={height}
+      aria-valuemin={PANEL_MIN}
+      onKeyDown={(e) => {
+        const by = e.key === 'ArrowUp' ? -16 : e.key === 'ArrowDown' ? 16 : 0;
+        if (!by || e.metaKey || e.ctrlKey || e.altKey) return;
+        e.preventDefault();
+        useSidebarLayout.getState().setHeight(id, Math.min(Math.max(PANEL_MIN, window.innerHeight - 160), Math.max(PANEL_MIN, height + by)));
+      }}
       onPointerDown={start}
       onDoubleClick={() => useSidebarLayout.getState().setHeight(id, PANEL_DEFAULT)}
-      className="group/r flex h-2.5 cursor-row-resize items-center justify-center border-t border-sidebar-border/60 hover:bg-sidebar-hover"
+      className="group/r flex h-2.5 cursor-row-resize items-center justify-center outline-none"
     >
-      <span className="h-[3px] w-8 rounded-full bg-muted-foreground/25 transition-colors group-hover/r:bg-muted-foreground/60" />
+      <span className="h-[3px] w-8 rounded-full transition-colors group-hover/r:bg-muted-foreground/60 group-focus-visible/r:bg-ring" />
     </div>
   );
 }

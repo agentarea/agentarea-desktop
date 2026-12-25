@@ -2,11 +2,28 @@
 @import 'tw-animate-css';
 
 @font-face {
-  font-family: 'Geist';
-  src: url('./assets/fonts/Geist-Variable.woff2') format('woff2');
+  font-family: 'Inter';
+  src: url('./assets/fonts/Inter-Latin.woff2') format('woff2');
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./assets/fonts/Inter-Cyrillic.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./assets/fonts/Inter-Ruble.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+20BD;
 }
 
 @custom-variant dark (&:is(.dark *));
@@ -39,6 +56,7 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
   --color-sidebar: var(--sidebar);
+  --color-rail: var(--rail);
   --color-drop: var(--drop);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-worktree-sidebar: var(--worktree-sidebar);
@@ -73,6 +91,16 @@
   --color-terminal-pane-title-on-light-input-bg: var(--terminal-pane-title-on-light-input-bg);
   --color-terminal-pane-title-on-light-separator: var(--terminal-pane-title-on-light-separator);
   --color-ai-action-accent: var(--ai-action-accent);
+  --color-primary-hover: var(--primary-hover);
+  --color-brand-action: var(--brand-action);
+  --color-brand-action-hover: var(--brand-action-hover);
+  --color-brand-action-foreground: var(--brand-action-foreground);
+  --color-link: var(--link);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-accent-subtle-foreground: var(--accent-subtle-foreground);
+  --color-status-info: var(--status-info);
+  --color-status-attention: var(--status-attention);
+  --color-status-danger: var(--status-danger);
   --color-status-success: var(--status-success);
   --color-status-success-background: var(--status-success-background);
   --color-status-success-border: var(--status-success-border);
@@ -85,77 +113,102 @@
   --color-git-graph-lane-4: var(--git-graph-lane-4);
   --color-git-graph-lane-5: var(--git-graph-lane-5);
   --color-annotation-highlight: var(--annotation-highlight);
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
+  /* Three corners, as in Design.md: 4 px for small controls, 6 for controls and panels, 8 at most. */
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
-  --radius-3xl: calc(var(--radius) * 2.2);
-  --radius-4xl: calc(var(--radius) * 2.6);
+  --radius-xl: var(--radius);
+  --radius-2xl: var(--radius);
+  --radius-3xl: var(--radius);
+  --radius-4xl: var(--radius);
+  --text-section: 1rem;
+  --text-section--line-height: 1.5rem;
+  --text-section--font-weight: 600;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-compact: 0.8125rem;
+  --text-compact--line-height: 1.125rem;
+  --text-control: 0.8125rem;
+  --text-control--line-height: 1.125rem;
+  --text-control--font-weight: 500;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-meta: 0.6875rem;
+  --text-meta--line-height: 1rem;
+  --text-meta--font-weight: 500;
 }
 
 /* ── Light Mode ──────────────────────────────────────── */
 
 :root {
-  --app-font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --app-font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-sans: var(--app-font-family);
   --font-mono:
     'SF Mono', SFMono-Regular, ui-monospace, 'Cascadia Code', Menlo, Consolas, 'Liberation Mono',
     monospace;
-  /* Why: Codex's rounded, friendly geometry — rounded-lg rows land near 12px,
-     the composer card near 26px. */
-  --radius: 0.75rem;
-  /* Codex desktop palette: pure white surface, near-black ink, neutral grays
-     only. No tinted/blue-ish/beige tokens — every gray below sits on the
-     same neutral axis (equal R/G/B). */
-  --background: #ffffff;
+  --radius: 0.5rem;
+  /* The roles and values of AgentArea's web app (agentarea-webapp/src/styles/theme.css).
+     One name differs: `accent` here is the neutral hover fill, not the filled blue. */
+  --background: #fcfcfd;
   --editor-surface: #ffffff;
-  --foreground: #0d0d0d;
+  --foreground: #181a1f;
   --card: #ffffff;
-  --card-foreground: #0d0d0d;
+  --card-foreground: #181a1f;
   --popover: #ffffff;
-  --popover-foreground: #0d0d0d;
-  --primary: #0d0d0d;
+  --popover-foreground: #181a1f;
+  --primary: #3258b6;
   --primary-foreground: #ffffff;
-  --secondary: #f3f3f3;
-  --secondary-foreground: #0d0d0d;
-  --muted: #f5f5f5;
-  --muted-foreground: #6b6b6b;
-  --muted-foreground-subtle: #8f8f8f;
-  --accent: #efefef;
-  --accent-foreground: #0d0d0d;
-  --destructive: #d92d20;
-  --destructive-foreground: #fef3f2;
-  --border: #ececec;
-  --input: #ececec;
-  --ring: #c7c7c7;
+  --primary-hover: #254393;
+  --brand-action: #181a1f;
+  --brand-action-hover: #343941;
+  --brand-action-foreground: #ffffff;
+  --link: #3258b6;
+  --accent-subtle: #edf1fa;
+  --accent-subtle-foreground: #3258b6;
+  --status-info: #3258b6;
+  --status-attention: #181a1f;
+  --status-danger: #b42332;
+  --secondary: #eef0f3;
+  --secondary-foreground: #181a1f;
+  --muted: #eef0f3;
+  --muted-foreground: #575e69;
+  --muted-foreground-subtle: #626a76;
+  --accent: #eef0f3;
+  --accent-foreground: #181a1f;
+  --destructive: #b42332;
+  --destructive-foreground: #ffffff;
+  --border: #dfe2e7;
+  --input: #7d8591;
+  --ring: #3258b6;
   --terminal-pane-locate: var(--color-blue-600);
   /* split view: where a dragged thread will land */
-  --drop: #2f7cf6;
-  --ai-action-accent: #8f8f8f;
-  --status-success: #15803d;
+  --drop: #3258b6;
+  --ai-action-accent: #75808b;
+  --status-success: #08754d;
   --status-success-background: color-mix(in srgb, var(--status-success) 10%, transparent);
   --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
-  --chart-1: #d1a441;
-  --chart-2: #d97706;
-  --chart-3: #b45309;
-  --chart-4: #92400e;
-  --chart-5: #78350f;
-  --worktree-sidebar: #f5f5f5;
-  --worktree-sidebar-foreground: #0d0d0d;
-  --worktree-sidebar-accent: #eaeaea;
-  --worktree-sidebar-accent-foreground: #0d0d0d;
-  --worktree-sidebar-border: #ececec;
-  --worktree-sidebar-ring: #c7c7c7;
-  --sidebar: #f9f9f9;
-  --sidebar-foreground: #0d0d0d;
-  --sidebar-primary: #0d0d0d;
+  --chart-1: #3258b6;
+  --chart-2: #434955;
+  --chart-3: #626a76;
+  --chart-4: #75808b;
+  --chart-5: #848a94;
+  --worktree-sidebar: #f5f6f8;
+  --worktree-sidebar-foreground: #151515;
+  --worktree-sidebar-accent: #e9ebef;
+  --worktree-sidebar-accent-foreground: #151515;
+  --worktree-sidebar-border: #dedede;
+  --worktree-sidebar-ring: #3258b6;
+  --sidebar: #f5f6f8;
+  /* the workspace rail: a shade darker than the sidebar, so the two read as separate columns */
+  --rail: #f3f4f6;
+  --sidebar-foreground: #151515;
+  --sidebar-primary: #3258b6;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #ececec;
-  --sidebar-accent-foreground: #0d0d0d;
-  --sidebar-hover: #efefef;
-  --sidebar-border: #ececec;
-  --sidebar-ring: #c7c7c7;
+  --sidebar-accent: #e9ebef;
+  --sidebar-accent-foreground: #151515;
+  --sidebar-hover: #eef0f3;
+  --sidebar-border: #dedede;
+  --sidebar-ring: #3258b6;
   --terminal-pane-title-on-dark-fg: rgb(255 255 255 / 0.52);
   --terminal-pane-title-on-dark-input-fg: rgb(255 255 255 / 0.7);
   --terminal-pane-title-on-dark-placeholder: rgb(255 255 255 / 0.38);
@@ -185,61 +238,70 @@
   --git-graph-lane-3: #994f00;
   --git-graph-lane-4: #40b0a6;
   --git-graph-lane-5: #b66dff;
-  --annotation-highlight: #f59e0b;
+  --annotation-highlight: #3258b6;
 }
 
 /* ── Dark Mode ───────────────────────────────────────── */
 
 .dark {
-  --background: #0a0a0a;
-  --editor-surface: #1e1e1e;
-  --foreground: #fafafa;
-  --card: #171717;
-  --card-foreground: #fafafa;
-  --popover: #171717;
-  --popover-foreground: #fafafa;
-  --primary: #e5e5e5;
-  --primary-foreground: #171717;
-  --secondary: #262626;
-  --secondary-foreground: #fafafa;
-  --muted: #262626;
-  --muted-foreground: #a1a1a1;
-  --muted-foreground-subtle: #8a8a8a;
-  --accent: #313131;
-  --accent-foreground: #fafafa;
-  --destructive: #ff6568;
-  --destructive-foreground: #df2225;
-  --border: rgb(255 255 255 / 0.07);
-  --input: rgb(255 255 255 / 0.15);
-  --ring: #737373;
+  --background: #141619;
+  --editor-surface: #202328;
+  --foreground: #f2f4f7;
+  --card: #202328;
+  --card-foreground: #f2f4f7;
+  --popover: #25282e;
+  --popover-foreground: #f2f4f7;
+  --primary: #365cc4;
+  --primary-foreground: #ffffff;
+  --primary-hover: #4268cc;
+  --brand-action: #383d46;
+  --brand-action-hover: #434955;
+  --brand-action-foreground: #ffffff;
+  --link: #9eb4f3;
+  --accent-subtle: #232d46;
+  --accent-subtle-foreground: #9eb4f3;
+  --status-info: #9eb4f3;
+  --status-attention: #f2f4f7;
+  --status-danger: #ff9ba7;
+  --secondary: #292d33;
+  --secondary-foreground: #f2f4f7;
+  --muted: #292d33;
+  --muted-foreground: #acb2bc;
+  --muted-foreground-subtle: #a6adba;
+  --accent: #2d3138;
+  --accent-foreground: #f2f4f7;
+  --destructive: #bf3044;
+  --destructive-foreground: #ffffff;
+  --border: #383d46;
+  --input: #737c8a;
+  --ring: #9eb4f3;
   --terminal-pane-locate: var(--color-blue-400);
-  --drop: #5b9bff;
-  --ai-action-accent: #a1a1a1;
-  --status-success: #86efac;
+  --drop: #9eb4f3;
+  --ai-action-accent: #87919e;
+  --status-success: #60d5a5;
   --status-success-background: color-mix(in srgb, var(--status-success) 10%, transparent);
   --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
-  --chart-1: #e3b341;
-  --chart-2: #e8a33d;
-  --chart-3: #b45309;
-  --chart-4: #92400e;
-  --chart-5: #78350f;
-  /* Why: light mode sets worktree-sidebar to secondary (#f5f5f5); mirror that
-     lift in dark mode so the panel reads clearly above #0a0a0a canvas. */
-  --worktree-sidebar: #2a2a2a;
-  --worktree-sidebar-foreground: #fafafa;
-  --worktree-sidebar-accent: #353535;
-  --worktree-sidebar-accent-foreground: #fafafa;
-  --worktree-sidebar-border: rgb(255 255 255 / 0.1);
-  --worktree-sidebar-ring: #737373;
-  --sidebar: #171717;
-  --sidebar-foreground: #fafafa;
-  --sidebar-primary: #e5e5e5;
-  --sidebar-primary-foreground: #171717;
-  --sidebar-accent: #2a2a2a;
-  --sidebar-accent-foreground: #fafafa;
-  --sidebar-hover: #232323;
-  --sidebar-border: rgb(255 255 255 / 0.07);
-  --sidebar-ring: #525252;
+  --chart-1: #9eb4f3;
+  --chart-2: #c9ced6;
+  --chart-3: #a6adba;
+  --chart-4: #87919e;
+  --chart-5: #707984;
+  --worktree-sidebar: #1b1d21;
+  --worktree-sidebar-foreground: #f4f4f4;
+  --worktree-sidebar-accent: #2d3138;
+  --worktree-sidebar-accent-foreground: #f4f4f4;
+  --worktree-sidebar-border: #363636;
+  --worktree-sidebar-ring: #9eb4f3;
+  --sidebar: #1b1d21;
+  --rail: #181a1e;
+  --sidebar-foreground: #f4f4f4;
+  --sidebar-primary: #365cc4;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #2d3138;
+  --sidebar-accent-foreground: #f4f4f4;
+  --sidebar-hover: #26292f;
+  --sidebar-border: #363636;
+  --sidebar-ring: #9eb4f3;
   --terminal-pane-title-on-dark-fg: rgb(255 255 255 / 0.52);
   --terminal-pane-title-on-dark-input-fg: rgb(255 255 255 / 0.7);
   --terminal-pane-title-on-dark-placeholder: rgb(255 255 255 / 0.38);
@@ -269,7 +331,7 @@
   --git-graph-lane-3: #ce9178;
   --git-graph-lane-4: #40b0a6;
   --git-graph-lane-5: #b66dff;
-  --annotation-highlight: #fbbf24;
+  --annotation-highlight: #9eb4f3;
 }
 
 .linear-priority-bars {
@@ -315,6 +377,8 @@ body {
   background: var(--background);
   color: var(--foreground);
   -webkit-font-smoothing: antialiased;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   overflow: hidden;
 }
 
@@ -337,6 +401,10 @@ body.pane-dragging * {
   cursor: grabbing !important;
   user-select: none !important;
 }
+/* A width being dragged follows the pointer at once. */
+body.pane-resizing-row [data-nav] {
+  transition: none;
+}
 body.pane-resizing-row,
 body.pane-resizing-row * {
   cursor: col-resize !important;
@@ -346,4 +414,41 @@ body.pane-resizing-col,
 body.pane-resizing-col * {
   cursor: row-resize !important;
   user-select: none !important;
+}
+
+/* Generated avatars, as in the web app (globals.css there): only the hue varies,
+   set per element by avatarHueStyle(). */
+.avatar-tile {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  isolation: isolate;
+}
+.avatar-graphite {
+  background-color: var(--muted);
+  background-image: linear-gradient(180deg, var(--card), var(--muted));
+  box-shadow:
+    inset 0 1px 0 #fff,
+    inset 0 0 0 0.5px rgba(9, 9, 11, 0.115),
+    0 1px 1.5px rgba(9, 9, 11, 0.07),
+    0 3px 8px -3px rgba(9, 9, 11, 0.1);
+  color: oklch(0.525 0.135 var(--avatar-hue, 252));
+}
+.dark .avatar-graphite {
+  background-color: var(--muted);
+  background-image: linear-gradient(180deg, var(--muted) 0%, var(--card) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 4px 10px -4px rgba(0, 0, 0, 0.5);
+  color: oklch(0.79 0.125 var(--avatar-hue, 252));
+}
+.avatar-pigment {
+  background-color: oklch(0.58 0.12 var(--avatar-hue, 252));
+  color: #ffffff;
+}
+.dark .avatar-pigment {
+  background-color: oklch(0.56 0.115 var(--avatar-hue, 252));
 }

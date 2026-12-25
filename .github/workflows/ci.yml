@@ -24,6 +24,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Typecheck + frontend build
         run: pnpm build
+      - name: API routes exist on the live servers
+        run: node scripts/check-api-routes.mjs
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test
