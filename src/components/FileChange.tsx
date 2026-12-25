@@ -2,15 +2,16 @@ import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Message } from '@/data';
+import { visibleText } from '@/lib/toolCalls';
 import { FileChip, localRef, useThreadFolder } from './FileChip';
 
 /** Tools whose calls show as file-change rows instead of inside "Used N tools". */
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'fileChange']);
 export const isFileChange = (m: Message) => m.role === 'tool' && !!m.tool && FILE_TOOLS.has(m.tool);
 
-type Line = { kind: '+' | '-' | ' ' | '@'; text: string };
+export type Line = { kind: '+' | '-' | ' ' | '@'; text: string };
 
-interface Change {
+export interface Change {
   path: string;
   verb: 'Created' | 'Edited' | 'Deleted';
   lines: Line[];
@@ -63,7 +64,7 @@ function parse(text: string): any {
 }
 
 /** What a file tool call changed, derived from its raw input (and, for Write, its result). */
-function changesOf(m: Message): Change[] {
+export function changesOf(m: Message): Change[] {
   const input = parse(m.text);
   if (!input) return [];
   if (m.tool === 'fileChange')
@@ -116,14 +117,26 @@ function changesOf(m: Message): Change[] {
 
 const MAX_LINES = 300;
 
-function DiffView({ lines, dense }: { lines: Line[]; dense?: boolean }) {
+/** Every line of it, nothing cut, for the box it is read in (ReadBox): a change that is yet to be allowed. */
+export function DiffLines({ lines }: { lines: Line[] }) {
+  // A row for each of very many lines would be slow; those are told apart by their sign alone.
+  if (lines.length > 3000) return lines.map((l) => `${l.kind === '@' ? ' ' : l.kind} ${visibleText(l.text)}`).join('\n');
+  return lines.map((l, i) => (
+    <div key={i} className={cn('-mx-2.5 flex pr-3', l.kind === '+' && 'bg-status-success/10 text-status-success', l.kind === '-' && 'bg-status-danger/10 text-status-danger', l.kind === '@' && 'text-muted-foreground', l.kind === ' ' && 'text-foreground/75')}>
+      <span className="w-6 shrink-0 text-center opacity-60 select-none">{l.kind === '@' ? '' : l.kind}</span>
+      <span className="min-w-0">{visibleText(l.text) || ' '}</span>
+    </div>
+  ));
+}
+
+export function DiffView({ lines, dense }: { lines: Line[]; dense?: boolean }) {
   const shown = lines.slice(0, MAX_LINES);
   return (
     <div className="mt-1 mb-0.5 overflow-hidden rounded-lg border border-border bg-background">
       <pre
         className={cn(
           'max-h-80 overflow-auto py-1 font-mono leading-[1.55] scrollbar-sleek',
-          dense ? 'text-[10.5px]' : 'text-[11.5px]',
+          dense ? 'text-meta' : 'text-caption',
         )}
       >
         {shown.map((l, i) => (
@@ -131,8 +144,8 @@ function DiffView({ lines, dense }: { lines: Line[]; dense?: boolean }) {
             key={i}
             className={cn(
               'flex min-w-max pr-3',
-              l.kind === '+' && 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300',
-              l.kind === '-' && 'bg-red-500/10 text-red-800 dark:text-red-300',
+              l.kind === '+' && 'bg-status-success/10 text-status-success',
+              l.kind === '-' && 'bg-status-danger/10 text-status-danger',
               l.kind === '@' && 'text-muted-foreground/70',
               l.kind === ' ' && 'text-foreground/75',
             )}
@@ -157,7 +170,7 @@ function ChangeRow({ change, status, dense }: { change: Change; status: 'running
   const removed = change.lines.filter((l) => l.kind === '-').length;
   const Chevron = open ? ChevronDown : ChevronRight;
   return (
-    <div className={cn('min-w-0', dense ? 'text-[11.5px]' : 'text-[13px]')}>
+    <div className={cn('min-w-0', dense ? 'text-caption' : 'text-compact')}>
       <div
         role="button"
         tabIndex={0}
@@ -167,10 +180,10 @@ function ChangeRow({ change, status, dense }: { change: Change; status: 'running
       >
         <span className="shrink-0">{status === 'running' ? change.verb.replace(/ed$/, 'ing') : change.verb}</span>
         <FileChip file={file} className="min-w-0" />
-        {added > 0 && <span className="shrink-0 font-mono text-[0.92em] text-emerald-600 dark:text-emerald-400">+{added}</span>}
-        {removed > 0 && <span className="shrink-0 font-mono text-[0.92em] text-red-600 dark:text-red-400">−{removed}</span>}
-        {status === 'running' && <span className="size-1 shrink-0 animate-pulse rounded-full bg-chart-2" />}
-        {status === 'failed' && <span className="shrink-0 text-[0.92em] text-destructive">failed</span>}
+        {added > 0 && <span className="shrink-0 font-mono text-[0.92em] text-status-success">+{added}</span>}
+        {removed > 0 && <span className="shrink-0 font-mono text-[0.92em] text-status-danger">−{removed}</span>}
+        {status === 'running' && <span className="size-1 shrink-0 animate-pulse rounded-full bg-status-info" />}
+        {status === 'failed' && <span className="shrink-0 text-[0.92em] text-status-danger">failed</span>}
         <Chevron className="size-3 shrink-0 self-center opacity-0 transition-opacity group-hover:opacity-60" />
       </div>
       {open && change.lines.length > 0 && <DiffView lines={change.lines} dense={dense} />}

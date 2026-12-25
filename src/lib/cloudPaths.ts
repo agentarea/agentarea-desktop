@@ -15,6 +15,12 @@ export interface Listing {
   files: WorkspaceFile[];
   /** trailing-slash folders, kept so empty ones show */
   directories: string[];
+  /** the workspace holds more than the server lists */
+  truncated?: boolean;
+  /** what to say at the end of a folder, by path: not read yet, unreadable, cut; '' is the top one */
+  notes?: Record<string, string>;
+  /** paths git ignores */
+  ignored?: Set<string>;
 }
 
 export interface CloudEntry {

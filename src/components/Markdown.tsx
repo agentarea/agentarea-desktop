@@ -1,8 +1,9 @@
-import { Children, isValidElement, memo, type ComponentProps, type ReactElement, type ReactNode } from 'react';
+import { Children, isValidElement, memo, useContext, type ComponentProps, type ReactElement, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { webAppUrl } from '@/lib/config';
 import { cn } from '@/lib/utils';
-import { FileChip, localRef, openExternal, useThreadFolder } from './FileChip';
+import { FileChip, LinkOpener, LinksOff, localRef, openExternal, useThreadFolder } from './FileChip';
 
 const textOf = (node: ReactNode): string =>
   Children.toArray(node)
@@ -12,6 +13,9 @@ const textOf = (node: ReactNode): string =>
 /** Links: local paths become file chips, web links open in the browser (never in the webview). */
 function Link({ href = '', children }: ComponentProps<'a'>) {
   const folder = useThreadFolder();
+  const off = useContext(LinksOff);
+  const openInTask = useContext(LinkOpener);
+  if (off) return <>{children}{textOf(children) !== href && ` (${href})`}</>;
   const file = localRef(href, folder);
   if (file) {
     const label = textOf(children).trim();
@@ -20,13 +24,16 @@ function Link({ href = '', children }: ComponentProps<'a'>) {
     return <FileChip file={file} label={pathy ? undefined : label} />;
   }
   const web = /^(https?|mailto):/i.test(href);
+  // AgentArea itself opens where the user is signed in to it.
+  const inTask = openInTask && /^https?:/i.test(href) && !href.startsWith(webAppUrl('/') ?? '\n') ? openInTask : null;
   return (
     <a
       href={href}
-      title={web ? href : undefined}
+      title={inTask ? `${href}\nOpens in the agent’s browser · ⌘-click for yours` : web ? href : undefined}
       onClick={(e) => {
         e.preventDefault();
-        if (web) void openExternal(href);
+        if (inTask && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) inTask(href);
+        else if (web) void openExternal(href);
       }}
       className="font-medium text-foreground underline decoration-foreground/25 underline-offset-2 hover:decoration-foreground/70"
     >
@@ -53,7 +60,7 @@ function CodeBlock({ children }: ComponentProps<'pre'>) {
   const text = textOf(code?.props?.children ?? children).replace(/\n$/, '');
   return (
     <div className="my-2 overflow-hidden rounded-lg bg-muted">
-      {lang && <div className="px-3 pt-1.5 text-[10.5px] font-medium text-muted-foreground/80">{lang}</div>}
+      {lang && <div className="px-3 pt-1.5 text-meta font-medium text-muted-foreground/80">{lang}</div>}
       <pre className={cn('max-w-full overflow-x-auto px-3 font-mono text-[0.86em] leading-normal text-foreground/90', lang ? 'pt-1 pb-2' : 'py-2')}>
         <code>{text}</code>
       </pre>

@@ -7,6 +7,7 @@
  */
 import { create } from 'zustand';
 import { groupsKey, useAppStore } from '@/store';
+import { onAccountChange } from './account';
 import { leaves, usePanes, type Node, type PaneContent } from './panes';
 import { usePlugins } from './plugins';
 
@@ -130,14 +131,18 @@ usePanes.subscribe((s, prev) => {
   saveSoon(next);
 });
 
-// Another workspace has its own groups. Runs before the old threads leave
-// their panes, so an open group is let go of before it could save that.
-useAppStore.subscribe((s, prev) => {
-  if (s.workspaceId === prev.workspaceId) return;
+// Another workspace, or another account in it, has its own groups. Runs before the
+// old threads leave their panes, so an open group is let go of before it could save that.
+let shown = groupsKey();
+function follow() {
+  if (shown === groupsKey()) return;
+  shown = groupsKey();
   flush();
   const wasOpen = !!useGroups.getState().activeId;
   useGroups.setState({ groups: load(), activeId: null, naming: false });
   if (wasOpen) usePanes.getState().single();
-});
+}
+useAppStore.subscribe(follow);
+onAccountChange(follow);
 
 if (typeof window !== 'undefined') window.addEventListener('beforeunload', flush);

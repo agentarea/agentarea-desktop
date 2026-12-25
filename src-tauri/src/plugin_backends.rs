@@ -245,7 +245,7 @@ pub struct Grant {
     pub instances: Vec<String>,
 }
 
-/// One MCP instance of the active workspace (`GET /v1/workspaces/{slug}/mcp-server-instances/`).
+/// One MCP instance of the active workspace (`GET /v1/workspaces/{slug}/connections/?kind=mcp`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -259,6 +259,8 @@ pub struct Context {
     pub env: String,
     pub slug: Option<String>,
     pub api_base: Option<String>,
+    /// the user signed in, whose workspace this is
+    pub account: Option<String>,
     /// None = not signed in, or the listing failed (`error` says why)
     pub instances: Option<Vec<Instance>>,
     pub error: Option<String>,
@@ -384,8 +386,9 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Local { data_dir: PathBuf },
-    /// `binding`: the approved instance (see `binding()`)
-    Cloud { url: String, api_base: String, binding: String },
+    /// `account`: whose sign-in it goes with; `binding`: the approved instance
+    /// (see `binding()`)
+    Cloud { url: String, api_base: String, account: Option<String>, binding: String },
 }
 
 impl Target {
@@ -393,7 +396,7 @@ impl Target {
     pub fn key(&self) -> String {
         match self {
             Target::Local { data_dir } => format!("local:{}", data_dir.display()),
-            Target::Cloud { url, .. } => format!("cloud:{url}"),
+            Target::Cloud { url, account, .. } => format!("cloud:{}:{url}", account.as_deref().unwrap_or("-")),
         }
     }
 }
@@ -425,11 +428,13 @@ pub struct Caller {
     pub pin: Option<PinGuard>,
     pub redactor: Option<Redactor>,
     session: Mutex<Option<String>>,
+    /// see `runners::Guards::lost`
+    pub lost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Caller {
     pub fn new(plugin: &str, pin: Option<PinGuard>, redactor: Option<Redactor>) -> Caller {
-        Caller { plugin: plugin.into(), pin, redactor, session: Mutex::default() }
+        Caller { plugin: plugin.into(), pin, redactor, session: Mutex::default(), lost: Arc::default() }
     }
 
     /// `initialize` ties the caller's session to route `key`; a later message
@@ -559,7 +564,12 @@ impl Backends {
             Where::Local => Ok(Target::Local { data_dir: data_dir(&self.root, ctx, &e.id) }),
             Where::Cloud => match (&ctx.api_base, &p.instance) {
                 (Some(base), Some(inst)) => {
-                    Ok(Target::Cloud { url: cloud_url(base, inst), api_base: base.clone(), binding: binding(ctx, inst) })
+                    Ok(Target::Cloud {
+                        url: cloud_url(base, inst),
+                        api_base: base.clone(),
+                        account: ctx.account.clone(),
+                        binding: binding(ctx, inst),
+                    })
                 }
                 _ => Err("not signed in to AgentArea".into()),
             },
@@ -845,6 +855,7 @@ pub fn plugin_backends_set_context(
     env: String,
     slug: Option<String>,
     api_base: Option<String>,
+    account: Option<String>,
     instances: Option<Vec<Instance>>,
     error: Option<String>,
 ) -> Result<(), String> {
@@ -861,7 +872,7 @@ pub fn plugin_backends_set_context(
             return Err(format!("invalid API base: {b}"));
         }
     }
-    global().set_context(Context { env, slug, api_base, instances, error });
+    global().set_context(Context { env, slug, api_base, account, instances, error });
     Ok(())
 }
 
@@ -925,6 +936,7 @@ mod tests {
             env: "ru".into(),
             slug: Some("acme".into()),
             api_base: Some("https://api.example".into()),
+            account: Some("ann".into()),
             instances: instances.map(|l| l.iter().map(|(id, name)| Instance { id: id.to_string(), name: name.to_string() }).collect()),
             error: None,
         }
@@ -1450,7 +1462,7 @@ mod tests {
     fn cloud_backend_forwards_to_the_platform_proxy() {
         let _live = crate::data_mcp::LIVE_TOKEN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp("cloud");
-        let (api, seen) = fake_proxy(4);
+        let (api, seen) = fake_proxy(6);
         let approved = Arc::new(AtomicBool::new(true));
         let a = approved.clone();
         let backends = Arc::new(Backends::new(
@@ -1460,19 +1472,20 @@ mod tests {
                 vec![Entry { id: "demo".into(), decl: decl(true, true), mode: Mode::Auto, grant }]
             }),
         ));
-        let with_instance = || Context {
+        let of = |account: &str| Context {
             env: "ru".into(),
             slug: Some("acme".into()),
             api_base: Some(api.clone()),
+            account: Some(account.into()),
             instances: Some(vec![Instance { id: INSTANCE.into(), name: "plugin:demo".into() }]),
             error: None,
         };
-        backends.set_context(with_instance());
+        backends.set_context(of("ann"));
         assert_eq!(backends.available().iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["demo"]);
         let mcp = mcp_for(&root, backends.clone());
         let url = mcp.plugin_url("demo");
         let token = mcp.issue_plugin_token("demo");
-        crate::data_mcp::set_cloud_token(api.clone(), Some("live-1".into()));
+        crate::data_mcp::set_cloud_token(api.clone(), Some("ann".into()), Some("live-1".into()));
 
         let (status, head, body) = rpc(&url, &token.token, Some("up-0"), &json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
         assert_eq!(status, 200, "{head}\n{body}");
@@ -1485,7 +1498,7 @@ mod tests {
         assert!(head.contains("mcp-session-id: up-1") && !head.contains("www-authenticate"), "{head}");
 
         // M4: an agent's token gets the body redacted; renewed token used at once.
-        crate::data_mcp::set_cloud_token(api.clone(), Some("live-2".into()));
+        crate::data_mcp::set_cloud_token(api.clone(), Some("ann".into()), Some("live-2".into()));
         let agent = mcp.issue_agent_plugin_token("demo", Redactor::new([("API_KEY", "sk-very-secret")])).unwrap();
         let (_, _, body) = rpc(&url, &agent.token, None, &json!({"jsonrpc":"2.0","id":10,"method":"ping"}));
         assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().auth, "Bearer live-2");
@@ -1500,16 +1513,31 @@ mod tests {
         approved.store(true, std::sync::atomic::Ordering::SeqCst);
 
         // Signed out: refused here, nothing reaches the platform.
-        crate::data_mcp::set_cloud_token(api.clone(), None);
+        crate::data_mcp::set_cloud_token(api.clone(), None, None);
         let (status, _, body) = rpc(&url, &token.token, None, &json!({"jsonrpc":"2.0","id":12,"method":"ping"}));
         assert_eq!(status, 401, "{body}");
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
 
+        // Another user of the same workspace signs in: a thread started before
+        // keeps out of their account, the plugin's own page moves to it.
+        crate::data_mcp::set_cloud_token(api.clone(), Some("ben".into()), Some("live-ben".into()));
+        let call = json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"x"}});
+        assert_eq!(rpc(&url, &token.token, None, &call).0, 401, "until the page's context has moved too");
+        backends.set_context(of("ben"));
+        let (status, _, body) = rpc(&url, &agent.token, None, &call);
+        assert!(status == 200 && body.contains("isn't signed in") && body.contains("\"isError\":true"), "{status} {body}");
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+        rpc(&url, &token.token, None, &json!({"jsonrpc":"2.0","id":14,"method":"initialize"}));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().auth, "Bearer live-ben");
+        crate::data_mcp::set_cloud_token(api.clone(), Some("ann".into()), Some("live-ann".into()));
+        rpc(&url, &agent.token, None, &call);
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().auth, "Bearer live-ann");
+
         // GET (SSE) is forwarded on a cloud route.
-        crate::data_mcp::set_cloud_token(api.clone(), Some("live-3".into()));
+        crate::data_mcp::set_cloud_token(api.clone(), Some("ben".into()), Some("live-3".into()));
         http("GET", &url, &token.token, Some("up-1"), &json!({}));
         assert!(seen.recv_timeout(Duration::from_secs(5)).unwrap().line.starts_with("GET /v1/mcp/"));
-        crate::data_mcp::set_cloud_token(api, None);
+        crate::data_mcp::set_cloud_token(api, None, None);
         plugin_trust::remove_snapshot(&root);
     }
 }

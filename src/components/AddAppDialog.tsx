@@ -41,7 +41,7 @@ export function AddAppDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         className="fixed top-1/2 left-1/2 z-50 flex h-[min(640px,86vh)] w-[min(720px,92vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-xl"
       >
         <div className="flex items-center gap-2 px-5 pt-4 pb-2">
-          <Dialog.Title className="flex-1 text-[15px] font-medium">Add an app to this device</Dialog.Title>
+          <Dialog.Title className="flex-1 text-body font-medium">Add an app to this device</Dialog.Title>
           <Dialog.Close asChild>
             <Button variant="ghost" size="icon-xs" aria-label="Close">
               <X />
@@ -92,13 +92,13 @@ function Row({
   return (
     <div className="border-b border-border px-5 py-3 last:border-b-0">
       <div className="flex items-start gap-3">
-        <EntityIcon name={name} icons={icons} seed={seed} className="mt-0.5 size-7 rounded-lg text-[10px]" />
+        <EntityIcon name={name} icons={icons} seed={seed} className="mt-0.5 size-7 rounded-lg text-meta" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="truncate text-sm font-medium">{name}</span>
             {meta}
           </div>
-          {description && <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{description}</p>}
+          {description && <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground">{description}</p>}
         </div>
         <div className="shrink-0">{action}</div>
       </div>
@@ -144,7 +144,7 @@ function InstallButton({ installed, busy, onClick, label = 'Install' }: { instal
 }
 
 function ErrorLine({ children }: { children: ReactNode }) {
-  return <p className="mt-2 break-words text-xs text-destructive">{children}</p>;
+  return <p className="mt-2 break-words text-caption text-status-danger">{children}</p>;
 }
 
 function Recommended() {
@@ -152,7 +152,7 @@ function Recommended() {
   const { busy, error, run } = useInstall();
   return (
     <ScrollArea className="h-full">
-      <p className="px-5 pt-3 text-xs text-muted-foreground">
+      <p className="px-5 pt-3 text-caption text-muted-foreground">
         Example MCP Apps from the Model Context Protocol project. They run here via <code>npx</code> — Node.js required.
       </p>
       {RECOMMENDED.map((spec) => (
@@ -161,7 +161,7 @@ function Recommended() {
           name={spec.name}
           seed={spec.id}
           description={spec.description}
-          meta={<span className="truncate text-[11px] text-muted-foreground-subtle">{spec.args[1]}</span>}
+          meta={<span className="truncate text-meta text-muted-foreground-subtle">{spec.args[1]}</span>}
           action={<InstallButton installed={installed.some((s) => s.id === spec.id)} busy={busy === spec.id} onClick={() => void run(spec)} />}
         >
           {error?.id === spec.id && <ErrorLine>{error.message}</ErrorLine>}
@@ -221,8 +221,8 @@ function RegistrySearch({ base }: { base: string }) {
         </Button>
       </form>
       <ScrollArea className="min-h-0 flex-1 border-t border-border">
-        {searchError && <p className="px-5 py-3 text-xs text-destructive">{searchError}</p>}
-        {results?.length === 0 && <p className="px-5 py-3 text-xs text-muted-foreground">Nothing found.</p>}
+        {searchError && <p className="px-5 py-3 text-caption text-status-danger">{searchError}</p>}
+        {results?.length === 0 && <p className="px-5 py-3 text-caption text-muted-foreground">Nothing found.</p>}
         {results?.map((server) => {
           const plan = installPlan(server);
           const id = slugId(server.name);
@@ -247,9 +247,9 @@ function RegistrySearch({ base }: { base: string }) {
               description={server.description}
               meta={
                 <>
-                  {server.version && <span className="text-[11px] text-muted-foreground-subtle">v{server.version}</span>}
+                  {server.version && <span className="text-meta text-muted-foreground-subtle">v{server.version}</span>}
                   {plan.kind === 'package' && (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                    <Badge variant="outline" className="px-1.5 py-0 text-meta font-normal">
                       {plan.pkg.registryType}
                     </Badge>
                   )}
@@ -274,18 +274,18 @@ function RegistrySearch({ base }: { base: string }) {
                 <div className="mt-3 ml-10 flex flex-col gap-2">
                   {plan.inputs.map((input) => (
                     <label key={input.key} className="flex flex-col gap-1">
-                      <span className="text-xs font-medium">
+                      <span className="text-caption font-medium">
                         {input.label}
-                        {input.required && <span className="text-destructive"> *</span>}
+                        {input.required && <span className="text-status-danger"> *</span>}
                       </span>
                       <Input
                         type={input.secret ? 'password' : 'text'}
-                        className="h-8 font-mono text-xs"
+                        className="h-8 font-mono text-caption"
                         placeholder={input.default ?? ''}
                         value={values[input.key] ?? ''}
                         onChange={(e) => setValues((v) => ({ ...v, [input.key]: e.target.value }))}
                       />
-                      {input.description && <span className="text-[11px] text-muted-foreground">{input.description}</span>}
+                      {input.description && <span className="text-meta text-muted-foreground">{input.description}</span>}
                     </label>
                   ))}
                   <div className="flex items-center gap-2">
@@ -296,7 +296,7 @@ function RegistrySearch({ base }: { base: string }) {
                     <Button size="xs" variant="ghost" onClick={() => setExpanded(null)}>
                       Cancel
                     </Button>
-                    <span className="text-[11px] text-muted-foreground-subtle">Stored in ~/AgentArea/mcp/servers.json</span>
+                    <span className="text-meta text-muted-foreground-subtle">Stored in ~/AgentArea/mcp/servers.json</span>
                   </div>
                 </div>
               )}
@@ -345,7 +345,7 @@ function Custom() {
   if (active) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <div className="flex items-center gap-2 px-5 pt-3 text-xs">
+        <div className="flex items-center gap-2 px-5 pt-3 text-caption">
           <Button size="xs" variant="ghost" onClick={() => setActive(null)}>
             ← Back
           </Button>
@@ -360,7 +360,7 @@ function Custom() {
     <ScrollArea className="h-full">
       <section className="px-5 py-4">
         <h3 className="text-sm font-medium">Your registries</h3>
-        <p className="mt-0.5 text-xs text-muted-foreground">
+        <p className="mt-0.5 text-caption text-muted-foreground">
           Any registry that implements the MCP registry API (<code>/v0/servers</code>) — for example your company’s.
         </p>
         <form onSubmit={addRegistry} className="mt-3 flex gap-2">
@@ -434,7 +434,7 @@ function ManualForm() {
   return (
     <section className="border-t border-border px-5 py-4">
       <h3 className="text-sm font-medium">Command or URL</h3>
-      <p className="mt-0.5 text-xs text-muted-foreground">
+      <p className="mt-0.5 text-caption text-muted-foreground">
         A stdio command the app runs, or the URL of a server already running (streamable HTTP, e.g. http://localhost:3402/mcp).
       </p>
       <form onSubmit={submit} className="mt-3 flex flex-col gap-2">
@@ -443,7 +443,7 @@ function ManualForm() {
           value={command}
           onChange={(e) => setCommand(e.target.value)}
           placeholder="npx -y @modelcontextprotocol/server-everything   or   http://localhost:3402/mcp"
-          className="h-8 font-mono text-xs"
+          className="h-8 font-mono text-caption"
           required
         />
         <textarea
@@ -452,7 +452,7 @@ function ManualForm() {
           placeholder={'Environment, one per line: API_KEY=…'}
           rows={3}
           className={cn(
-            'w-full resize-none rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs shadow-xs outline-none',
+            'w-full resize-none rounded-md border border-input bg-transparent px-3 py-2 font-mono text-caption shadow-xs outline-none',
             'placeholder:text-muted-foreground/60 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50',
           )}
         />

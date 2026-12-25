@@ -1,33 +1,30 @@
 /**
- * Apps: one catalog for everything with a UI — MCP Apps (servers this device
+ * The catalog's Plugins: everything with a UI — MCP Apps (servers this device
  * runs, the AgentArea workspace's instances) and apps built from a folder in
  * ~/AgentArea/plugins — and a details page for each. Opening an app shows it
  * full-width (App routes it); MCP servers without a UI are listed apart.
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { create } from 'zustand';
+import { CloudMark } from '@/assets/icons';
 import {
   AlertTriangle,
   ArrowLeft,
   ChevronRight,
-  Cloud,
+  Globe,
   Laptop,
   Pin,
   Play,
-  Plus,
-  RefreshCw,
   ShieldQuestion,
   Square,
   Trash2,
 } from 'lucide-react';
-import { AddAppDialog } from '@/components/AddAppDialog';
 import { EntityIcon } from '@/components/EntityIcon';
-import { usePinnedApps, type AppRef } from '@/lib/pinnedApps';
+import { pinKey, usePinnedApps, type AppRef, type GlobalPin } from '@/lib/pinnedApps';
 import { startPaneDrag } from './SplitView';
 import { PluginIcon } from '@/components/PluginIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { listMcpApps, type McpApp } from '@/lib/api';
 import {
   appsOf,
@@ -51,6 +48,8 @@ import {
   type ServerReview,
 } from '@/lib/plugins';
 import { pluginSection, useSidebarLayout } from '@/lib/sidebarLayout';
+import { ROW_RING, RowLink } from './RowLink';
+import { StatusIndicator, type StatusKind } from '@/components/ui/status-indicator';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store';
 
@@ -60,7 +59,7 @@ function errorText(e: unknown): string {
 
 type Filter = 'all' | 'device' | 'workspace';
 
-/** What the Apps screen shows: the catalog, or one entry's details (by entry id). */
+/** Which plugin's details the catalog shows (by entry id), and where the listed ones run. */
 export const useAppsScreen = create<{ detail: string | null; filter: Filter; show: (id: string | null) => void; setFilter: (f: Filter) => void }>(
   (set) => ({
     detail: null,
@@ -85,7 +84,7 @@ const lastLine = (text: string | null | undefined) => (text ?? '').trim().split(
 const failed = (s: LocalServer, starting: Record<string, boolean>, errors: Record<string, string>) =>
   serverState(s, !!starting[s.id], errors[s.id]) === 'error';
 
-/** How many apps need the user, for the sidebar's Apps entry. */
+/** How many apps need the user, for the sidebar's Catalog entry. */
 export function useAppsAttention(): number {
   const plugins = usePlugins((s) => s.plugins.filter((p) => pluginAttention(p, s.backends[p.id])).length);
   const servers = useLocalMcp((s) => s.servers.filter((x) => failed(x, s.starting, s.errors)).length);
@@ -110,7 +109,7 @@ const localRef = (a: LocalApp): AppRef => ({
   requiresInput: a.requiresInput,
   serverId: a.serverId,
 });
-const cloudRef = (a: McpApp, icons?: string[]): AppRef => ({
+const cloudRef = (a: McpApp, workspaceId?: string, icons?: string[]): AppRef => ({
   key: cloudKey(a),
   kind: 'cloud',
   title: a.title || a.tool_name,
@@ -121,18 +120,21 @@ const cloudRef = (a: McpApp, icons?: string[]): AppRef => ({
   resourceUri: a.resource_uri,
   requiresInput: a.requires_input,
   instanceId: a.instance_id,
+  workspaceId,
 });
 
-type Entry =
+export type Entry =
   | { kind: 'plugin'; id: string; plugin: Plugin }
   | { kind: 'app'; id: string; app: AppRef; description?: string | null }
   | { kind: 'server'; id: string; server: LocalServer };
 
-const titleOf = (e: Entry) => (e.kind === 'plugin' ? e.plugin.title : e.kind === 'app' ? e.app.title : e.server.name);
+export const titleOf = (e: Entry) => (e.kind === 'plugin' ? e.plugin.title : e.kind === 'app' ? e.app.title : e.server.name);
+export const entryAbout = (e: Entry) =>
+  e.kind === 'plugin' ? e.plugin.description : e.kind === 'app' ? e.description : e.server.description;
 const isWorkspace = (e: Entry) => e.kind === 'app' && e.app.kind === 'cloud';
 const shows = (filter: Filter, e: Entry) => filter === 'all' || (filter === 'workspace') === isWorkspace(e);
 
-// Installed servers start once per app run when the screen opens; one the user
+// Installed servers start once per app run when their list opens; one the user
 // stopped stays stopped.
 const autoStarted = new Set<string>();
 
@@ -145,28 +147,26 @@ const STATE_LABEL: Record<ServerState, string> = {
 
 function SourceBadge({ workspace }: { workspace: boolean }) {
   return (
-    <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10.5px] font-normal text-muted-foreground">
-      {workspace ? <Cloud /> : <Laptop />}
+    <Badge variant="outline" className="rounded-sm gap-1 px-1.5 py-0 text-meta font-normal text-muted-foreground">
+      {workspace ? <CloudMark /> : <Laptop />}
       {workspace ? 'Workspace' : 'This device'}
     </Badge>
   );
 }
 
-function StateDot({ state }: { state: ServerState }) {
-  return (
-    <span
-      className={cn(
-        'size-1.5 shrink-0 rounded-full',
-        state === 'running' && 'bg-emerald-500',
-        state === 'starting' && 'animate-pulse bg-amber-500',
-        state === 'error' && 'bg-destructive',
-        state === 'stopped' && 'bg-foreground/20',
-      )}
-    />
-  );
+const STATE_KIND: Record<ServerState, StatusKind> = { stopped: 'off', starting: 'running', running: 'active', error: 'failed' };
+
+/** On or off, and how its server is doing, in the words of a card. */
+export function entryState(e: Entry, data: AppsData): { kind: StatusKind; text: string } {
+  if (e.kind === 'server') {
+    const state = data.stateOf(e.server);
+    return { kind: STATE_KIND[state], text: STATE_LABEL[state] };
+  }
+  if (e.kind === 'plugin' && !e.plugin.enabled) return { kind: 'off', text: 'Off' };
+  return { kind: 'active', text: isWorkspace(e) ? 'In this workspace' : 'On this device' };
 }
 
-function EntryIcon({ entry, className }: { entry: Entry; className?: string }) {
+export function EntryIcon({ entry, className }: { entry: Entry; className?: string }) {
   if (entry.kind === 'plugin') {
     const p = entry.plugin;
     return p.icon ? (
@@ -174,11 +174,11 @@ function EntryIcon({ entry, className }: { entry: Entry; className?: string }) {
         <PluginIcon plugin={p} className="size-[55%] text-foreground/75" />
       </span>
     ) : (
-      <EntityIcon name={p.title} seed={p.id} className={cn('rounded-lg text-[11px]', className)} />
+      <EntityIcon name={p.title} seed={p.id} className={cn('rounded-lg text-meta', className)} />
     );
   }
   const { title, icons, seed } = entry.kind === 'app' ? entry.app : { title: entry.server.name, icons: entry.server.icons, seed: entry.server.id };
-  return <EntityIcon name={title} icons={icons} seed={seed} className={cn('rounded-lg text-[11px]', className)} />;
+  return <EntityIcon name={title} icons={icons} seed={seed} className={cn('rounded-lg text-meta', className)} />;
 }
 
 /** Open an app full-width (App switches to it). */
@@ -218,6 +218,31 @@ function SidebarButton({ entry, compact }: { entry: Entry; compact?: boolean }) 
   );
 }
 
+/** Pin to the Inbox, which is above the workspaces; the sidebar's own choice stays as it is. */
+function EverywhereButton({ entry, compact }: { entry: Entry; compact?: boolean }) {
+  const pin: GlobalPin | null = entry.kind === 'plugin' ? { kind: 'plugin', id: entry.plugin.id } : entry.kind === 'app' ? { kind: 'app', app: entry.app } : null;
+  const on = usePinnedApps((s) => !!pin && s.everywhere.some((p) => pinKey(p) === pinKey(pin)));
+  if (!pin) return null;
+  const label = on ? 'Unpin from all workspaces' : 'Pin to all workspaces';
+  return (
+    <Button
+      size={compact ? 'icon-xs' : 'sm'}
+      variant={compact ? 'ghost' : 'outline'}
+      aria-pressed={on}
+      aria-label={label}
+      title={on ? label : `${label}: shown in the Inbox`}
+      onClick={(ev) => {
+        ev.stopPropagation();
+        usePinnedApps.getState().toggleEverywhere(pin);
+      }}
+      className={cn(compact && (on ? 'text-foreground' : 'text-muted-foreground'), on && 'bg-accent')}
+    >
+      <Globe />
+      {!compact && (on ? 'In all workspaces' : 'Pin to all workspaces')}
+    </Button>
+  );
+}
+
 /** Small on/off switch. */
 function Toggle({ on, label, onChange }: { on: boolean; label: string; onChange: () => void }) {
   return (
@@ -231,11 +256,11 @@ function Toggle({ on, label, onChange }: { on: boolean; label: string; onChange:
         e.stopPropagation();
         onChange();
       }}
-      className={cn('relative h-4 w-7 shrink-0 rounded-full transition-colors', on ? 'bg-foreground' : 'bg-foreground/15')}
+      className={cn('relative h-4 w-7 shrink-0 rounded-full transition-colors', on ? 'bg-primary' : 'bg-foreground/20')}
     >
       <span
         className={cn(
-          'absolute top-0.5 left-0 size-3 rounded-full bg-background shadow-sm transition-transform',
+          'absolute top-0.5 left-0 size-3 rounded-full bg-white shadow-sm transition-transform',
           on ? 'translate-x-3.5' : 'translate-x-0.5',
         )}
       />
@@ -258,10 +283,10 @@ function Section({
 }) {
   return (
     <section>
-      <h2 className="mb-1.5 flex min-h-6 items-center gap-1.5 px-1 text-[12px] font-medium text-muted-foreground">
+      <h2 className="mb-1.5 flex min-h-6 items-center gap-1.5 px-1 text-caption font-medium text-muted-foreground">
         {icon}
         {title}
-        {!!count && <span className="rounded-full bg-secondary px-1.5 text-[11px] text-foreground">{count}</span>}
+        {!!count && <span className="rounded-full bg-secondary px-1.5 text-meta text-foreground">{count}</span>}
         {action && <span className="ml-auto flex items-center gap-1.5">{action}</span>}
       </h2>
       {children}
@@ -269,20 +294,19 @@ function Section({
   );
 }
 
-export interface AppsPanelProps {
-  /** signed in and connected to the control plane; workspace apps come from the API */
-  connected: boolean;
-}
-
-export function AppsPanel({ connected }: AppsPanelProps) {
+/**
+ * Everything the Plugins section lists. `connected`: signed in and connected to
+ * the control plane (workspace apps come from the API). `start`: start the
+ * installed servers, so their apps are there to click.
+ */
+export function useAppEntries(connected: boolean, start: boolean) {
   const [cloudApps, setCloudApps] = useState<McpApp[]>([]);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [pluginError, setPluginError] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
+  const workspaceId = useAppStore((s) => s.workspaceId);
   const connecting = useAppStore((s) => s.connection === 'connecting');
   const mcps = useAppStore((s) => s.mcps);
-  const detail = useAppsScreen((s) => s.detail);
   const filter = useAppsScreen((s) => s.filter);
 
   const servers = useLocalMcp((s) => s.servers);
@@ -304,7 +328,8 @@ export function AppsPanel({ connected }: AppsPanelProps) {
     } finally {
       setCloudLoading(false);
     }
-  }, [connected]);
+    // The list is the active workspace's; switching reloads it.
+  }, [connected, workspaceId]);
 
   // Agents write plugin folders while the app runs, so the list is re-read here.
   const loadPlugins = useCallback(async () => {
@@ -326,17 +351,17 @@ export function AppsPanel({ connected }: AppsPanelProps) {
     void loadPlugins();
   }, [loadPlugins]);
 
-  // Start installed servers so their apps are there to click.
   useEffect(() => {
-    const { reload, start } = useLocalMcp.getState();
+    const { reload, start: run } = useLocalMcp.getState();
     void reload().then(() => {
+      if (!start) return;
       for (const s of useLocalMcp.getState().servers) {
         if (s.status !== 'stopped' || autoStarted.has(s.id)) continue;
         autoStarted.add(s.id);
-        void start(s.id);
+        void run(s.id);
       }
     });
-  }, []);
+  }, [start]);
 
   const refresh = () => {
     void useLocalMcp.getState().reload();
@@ -349,87 +374,62 @@ export function AppsPanel({ connected }: AppsPanelProps) {
   const apps: Entry[] = [
     ...plugins.map((p): Entry => ({ kind: 'plugin', id: pluginSection(p.id), plugin: p })),
     ...localApps.map((a): Entry => ({ kind: 'app', id: localKey(a), app: localRef(a), description: a.description })),
-    ...cloudApps.map((a): Entry => ({ kind: 'app', id: cloudKey(a), app: cloudRef(a, iconsOf(a)), description: a.description })),
+    ...cloudApps.map((a): Entry => ({ kind: 'app', id: cloudKey(a), app: cloudRef(a, workspaceId ?? undefined, iconsOf(a)), description: a.description })),
   ];
   const serverEntries = servers.map((s): Entry => ({ kind: 'server', id: serverKey(s.id), server: s }));
   const all = [...apps, ...serverEntries];
-  const open = detail ? all.find((e) => e.id === detail) : undefined;
-
-  if (open) return <AppDetails entry={open} onStopped={(id) => autoStarted.add(id)} />;
-
   const reviewOf = (e: Entry): string | null =>
     e.kind === 'plugin'
       ? pluginAttention(e.plugin, backends[e.plugin.id])
       : e.kind === 'server' && failed(e.server, starting, errors)
         ? `Failed to start: ${lastLine(errors[e.server.id] ?? e.server.stderr) || 'the server exited'}`
         : null;
-  const review = all.filter((e) => reviewOf(e) && shows(filter, e));
-  const grid = apps.filter((e) => shows(filter, e) && !review.includes(e));
+  const review = all.filter((e) => reviewOf(e));
   const withApps = new Set(localApps.map((a) => a.serverId));
-  const toolsOnly = serverEntries.filter(
-    (e) => e.kind === 'server' && !withApps.has(e.server.id) && !review.includes(e) && filter !== 'workspace',
-  );
+  return {
+    all,
+    /** those with a UI that don't wait for the user */
+    apps: apps.filter((e) => !review.includes(e)),
+    toolsOnly: serverEntries.filter((e) => e.kind === 'server' && !withApps.has(e.server.id) && !review.includes(e)),
+    review,
+    reviewOf,
+    servers,
+    stateOf: (s: LocalServer) => serverState(s, !!starting[s.id], errors[s.id]),
+    startingCount: servers.filter((s) => starting[s.id]).length,
+    filter,
+    connected,
+    connecting,
+    pluginError,
+    listError,
+    cloudError,
+    loading: cloudLoading,
+    refresh,
+    onStopped: (id: string) => void autoStarted.add(id),
+  };
+}
 
+export type AppsData = ReturnType<typeof useAppEntries>;
+
+/** Installed plugins: what needs the user first, then a card each, then servers without a UI. */
+export function AppsSection({ data, query }: { data: AppsData; query: string }) {
+  const { filter, connected, connecting, pluginError, listError, cloudError, reviewOf } = data;
+  const q = query.trim().toLowerCase();
+  const visible = (e: Entry) => shows(filter, e) && (!q || `${titleOf(e)} ${entryAbout(e) ?? ''}`.toLowerCase().includes(q));
+  const review = data.review.filter(visible);
+  const grid = data.apps.filter(visible);
+  const toolsOnly = data.toolsOnly.filter(visible);
   const problems = [
     pluginError && filter !== 'workspace' && `Couldn’t read apps in ~/AgentArea/plugins: ${pluginError}`,
     listError && filter !== 'workspace' && `Couldn’t read MCP servers on this device: ${listError}`,
     cloudError && filter !== 'device' && `Couldn’t load workspace apps: ${cloudError}`,
   ].filter((p): p is string => !!p);
   const workspaceNote =
-    filter === 'device' || connected ? null : connecting ? 'Connecting to your workspace…' : 'Sign in to see your workspace’s apps.';
-  const startingCount = filter === 'workspace' ? 0 : servers.filter((s) => starting[s.id]).length;
+    filter === 'device' || connected ? null : connecting ? 'Connecting to your workspace…' : null;
+  const startingCount = filter === 'workspace' ? 0 : data.startingCount;
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek">
-      <div className="mx-auto flex max-w-5xl flex-col gap-6 px-6 pt-2 pb-10">
-        <div className="flex flex-wrap items-center gap-3">
-          <Tabs value={filter} onValueChange={(v) => useAppsScreen.getState().setFilter(v as Filter)}>
-            <TabsList>
-              <TabsTrigger value="all" className="px-3 text-[12.5px]">All</TabsTrigger>
-              <TabsTrigger value="device" className="px-3 text-[12.5px]">
-                <Laptop className="size-3.5" /> This device
-              </TabsTrigger>
-              <TabsTrigger value="workspace" className="px-3 text-[12.5px]">
-                <Cloud className="size-3.5" /> Workspace
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-          <span className="flex-1" />
-          <Button variant="ghost" size="icon-sm" onClick={refresh} disabled={cloudLoading} aria-label="Refresh" title="Refresh">
-            <RefreshCw className={cn('size-3.5', cloudLoading && 'animate-spin')} />
-          </Button>
-          <button
-            onClick={() => setAdding(true)}
-            className="flex shrink-0 items-center gap-1 rounded-full bg-foreground px-3 py-1 text-[12px] font-medium text-background"
-          >
-            <Plus className="size-3.5" /> Add app
-          </button>
-        </div>
-
-        {review.length > 0 && (
-          <Section title="Needs review" count={review.length} icon={<ShieldQuestion className="size-3.5 text-amber-600" />}>
-            <div className="flex flex-col overflow-hidden rounded-2xl border border-amber-500/30 bg-amber-500/[0.04]">
-              {review.map((e) => (
-                <div
-                  key={e.id}
-                  onClick={() => useAppsScreen.getState().show(e.id)}
-                  className="flex cursor-default items-center gap-3 border-b border-amber-500/20 px-3.5 py-2.5 transition-colors last:border-b-0 hover:bg-amber-500/[0.06]"
-                >
-                  <EntryIcon entry={e} className="size-7" />
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[13.5px] font-medium">{titleOf(e)}</span>
-                    <span className="truncate text-[12px] text-muted-foreground" title={reviewOf(e) ?? undefined}>
-                      {reviewOf(e)}
-                    </span>
-                  </span>
-                  <Button size="xs" variant="outline">
-                    {e.kind === 'server' ? 'Details' : 'Review…'}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </Section>
-        )}
+    <>
+        {review.length > 0 && <NeedsReview entries={review} reviewOf={reviewOf} />}
 
         <section className="flex flex-col gap-3">
           {grid.length > 0 ? (
@@ -438,35 +438,61 @@ export function AppsPanel({ connected }: AppsPanelProps) {
                 <AppCard key={e.id} entry={e} description={e.kind === 'plugin' ? e.plugin.description : e.kind === 'app' ? e.description : null} />
               ))}
             </div>
-          ) : (
-            <div className="rounded-2xl border border-dashed border-border px-6 py-10 text-center">
-              <p className="text-[13.5px] font-medium">
-                {startingCount ? 'Starting apps on this device…' : filter === 'workspace' ? 'No workspace apps' : 'No apps yet'}
+          ) : q ? null : (
+            <div className="rounded-lg border border-dashed border-border px-6 py-8 text-center">
+              <p className="text-compact font-medium">
+                {startingCount ? 'Starting apps on this device…' : filter === 'workspace' ? 'No plugins from the workspace' : 'No plugins yet'}
               </p>
-              <p className="mx-auto mt-1 max-w-md text-[12.5px] text-muted-foreground">
+              <p className="mx-auto mt-1 max-w-md text-compact text-muted-foreground">
                 {filter === 'workspace'
                   ? 'MCP servers in your AgentArea workspace that ship a UI show up here.'
-                  : 'Add an app to run it on this device. Apps with a UI from your AgentArea workspace show up here too.'}
+                  : 'Add one below to run it on this device. MCP servers with a UI from your AgentArea workspace show up here too.'}
               </p>
             </div>
           )}
           {grid.length > 0 && startingCount > 0 && (
-            <p className="px-1 text-[12px] text-muted-foreground">
+            <p className="px-1 text-caption text-muted-foreground">
               Starting {startingCount} {startingCount === 1 ? 'server' : 'servers'} on this device…
             </p>
           )}
-          {workspaceNote && <p className="px-1 text-[12px] text-muted-foreground">{workspaceNote}</p>}
+          {workspaceNote && <p className="px-1 text-caption text-muted-foreground">{workspaceNote}</p>}
           {problems.map((p) => (
-            <p key={p} role="alert" className="px-1 text-[12px] break-words text-destructive">
+            <p key={p} role="alert" className="px-1 text-caption break-words text-status-danger">
               {p}
             </p>
           ))}
         </section>
 
-        {toolsOnly.length > 0 && <ToolsGroup entries={toolsOnly} />}
+        {toolsOnly.length > 0 && <ToolsGroup entries={toolsOnly} data={data} />}
+    </>
+  );
+}
+
+/** What waits on the user: a backend to review, a server that failed. */
+export function NeedsReview({ entries, reviewOf }: { entries: Entry[]; reviewOf: (e: Entry) => string | null }) {
+  return (
+    <Section title="Needs review" count={entries.length} icon={<StatusIndicator kind="attention" label="Needs action" />}>
+      <div className="flex flex-col overflow-hidden rounded-lg border border-border bg-card">
+        {entries.map((e) => (
+          <div
+            key={e.id}
+            onClick={() => useAppsScreen.getState().show(e.id)}
+            className="flex cursor-default items-center gap-3 border-b border-border px-3.5 py-2.5 transition-colors last:border-b-0 hover:bg-muted/40"
+          >
+            <EntryIcon entry={e} className="size-7" />
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-control">{titleOf(e)}</span>
+              <span className="truncate text-caption text-muted-foreground" title={reviewOf(e) ?? undefined}>
+                {reviewOf(e)}
+              </span>
+            </span>
+            <Button size="xs" variant="outline">
+              {e.kind === 'server' ? 'Details' : 'Review…'}
+            </Button>
+          </div>
+        ))}
       </div>
-      <AddAppDialog open={adding} onOpenChange={setAdding} />
-    </div>
+    </Section>
   );
 }
 
@@ -485,16 +511,16 @@ function AppCard({ entry, description }: { entry: Entry; description?: string | 
           ? startPaneDrag(ev, { kind: 'plugin', id: entry.plugin.id })
           : entry.kind === 'app' && startPaneDrag(ev, { kind: 'app', app: entry.app }))
       }
-      className="group flex cursor-default flex-col gap-2.5 rounded-2xl border border-border bg-background p-3.5 transition-colors select-none hover:border-muted-foreground/30 hover:bg-accent/40"
+      className="group flex cursor-default flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5 transition-colors select-none hover:bg-muted/40"
     >
       <div className="flex items-start gap-3">
         <EntryIcon entry={entry} className={cn('size-9', off && 'opacity-50')} />
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <span className={cn('truncate text-[13.5px] leading-tight font-medium', off && 'text-muted-foreground')}>{titleOf(entry)}</span>
+          <span className={cn('truncate text-compact leading-tight font-medium', off && 'text-muted-foreground')}>{titleOf(entry)}</span>
           <span className="flex min-w-0 items-center gap-1.5">
             <SourceBadge workspace={isWorkspace(entry)} />
-            {subtitle && <span className="truncate text-[11.5px] text-muted-foreground-subtle">{subtitle}</span>}
-            {off && <span className="text-[11.5px] text-muted-foreground-subtle">Off</span>}
+            {subtitle && <span className="truncate text-caption text-muted-foreground-subtle">{subtitle}</span>}
+            {off && <span className="text-caption text-muted-foreground-subtle">Off</span>}
           </span>
         </div>
         {plugin && (
@@ -505,12 +531,13 @@ function AppCard({ entry, description }: { entry: Entry; description?: string | 
           />
         )}
       </div>
-      <p className={cn('line-clamp-2 min-h-[36px] text-[12.5px] leading-[18px] text-muted-foreground', off && 'opacity-60')}>
+      <p className={cn('line-clamp-2 min-h-[36px] text-compact leading-[18px] text-muted-foreground', off && 'opacity-60')}>
         {description || 'No description.'}
       </p>
-      {error && <p className="text-[11.5px] break-words text-destructive">{error}</p>}
+      {error && <p className="text-caption break-words text-status-danger">{error}</p>}
       <div className="flex items-center gap-1.5">
         {!off && <SidebarButton entry={entry} compact />}
+        {!off && <EverywhereButton entry={entry} compact />}
         <span className="flex-1" />
         <Button
           size="xs"
@@ -540,10 +567,8 @@ function AppCard({ entry, description }: { entry: Entry; description?: string | 
 }
 
 /** Local MCP servers with no app UI (or not running): tools only, kept out of the app grid. */
-function ToolsGroup({ entries }: { entries: Entry[] }) {
+function ToolsGroup({ entries, data }: { entries: Entry[]; data: AppsData }) {
   const [open, setOpen] = useState(false);
-  const starting = useLocalMcp((s) => s.starting);
-  const errors = useLocalMcp((s) => s.errors);
   const tools = useLocalMcp((s) => s.tools);
   return (
     <Section
@@ -557,28 +582,27 @@ function ToolsGroup({ entries }: { entries: Entry[] }) {
     >
       {open && (
         <>
-          <p className="mb-2 px-1 text-[12px] text-muted-foreground">
+          <p className="mb-2 px-1 text-caption text-muted-foreground">
             MCP servers on this device without an app UI: they only give tools. A stopped server's apps show up above once it
             runs.
           </p>
-          <div className="flex flex-col overflow-hidden rounded-2xl border border-border">
+          <div className="flex flex-col overflow-hidden rounded-lg border border-border">
             {entries.map((e) => {
               if (e.kind !== 'server') return null;
               const s = e.server;
-              const state = serverState(s, !!starting[s.id], errors[s.id]);
+              const state = data.stateOf(s);
               return (
                 <div
                   key={e.id}
                   onClick={() => useAppsScreen.getState().show(e.id)}
-                  className="flex cursor-default items-center gap-2.5 border-b border-border px-3.5 py-2 transition-colors last:border-b-0 hover:bg-accent/50"
+                  className={cn('flex cursor-default items-center gap-2.5 border-b border-border px-3.5 py-2 transition-colors last:border-b-0 hover:bg-accent/50', ROW_RING)}
                 >
                   <EntryIcon entry={e} className="size-5 rounded-md text-[8px]" />
-                  <span className="min-w-0 shrink-0 truncate text-[13px]">{s.name}</span>
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground-subtle">{s.description}</span>
-                  <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-muted-foreground">
-                    <StateDot state={state} />
+                  <RowLink className="flex-none text-compact">{s.name}</RowLink>
+                  <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground-subtle">{s.description}</span>
+                  <StatusIndicator kind={STATE_KIND[state]} className="shrink-0 text-caption tabular-nums">
                     {state === 'running' && tools[s.id] ? `${tools[s.id].length} tools` : STATE_LABEL[state]}
-                  </span>
+                  </StatusIndicator>
                 </div>
               );
             })}
@@ -596,8 +620,8 @@ const PERMISSIONS: Record<string, string> = {
   exec: 'Run the programs it declares',
 };
 
-/** One app's page on the Apps screen: what it is, where it runs, what it may do, and what needs the user. */
-function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: string) => void }) {
+/** One plugin's page in the catalog: what it is, where it runs, what it may do, and what needs the user. */
+export function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: string) => void }) {
   const servers = useLocalMcp((s) => s.servers);
   const [error, setError] = useState<string | null>(null);
   const back = () => useAppsScreen.getState().show(null);
@@ -617,16 +641,16 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
       <div className="mx-auto flex max-w-3xl flex-col gap-6 px-6 pt-2 pb-10">
         <button
           onClick={back}
-          className="-ml-1 flex w-fit items-center gap-1 rounded-md px-1 py-0.5 text-[12.5px] text-muted-foreground transition-colors hover:text-foreground"
+          className="-ml-1 flex w-fit items-center gap-1 rounded-md px-1 py-0.5 text-compact text-muted-foreground transition-colors hover:text-foreground"
         >
-          <ArrowLeft className="size-3.5" /> All apps
+          <ArrowLeft className="size-3.5" /> Catalog
         </button>
 
         <div className="flex items-start gap-4">
-          <EntryIcon entry={entry} className="size-12 rounded-xl text-[14px]" />
+          <EntryIcon entry={entry} className="size-12 rounded-lg text-body" />
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <h1 className="truncate text-[17px] leading-tight font-semibold">{titleOf(entry)}</h1>
-            <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 text-caption text-muted-foreground">
               <SourceBadge workspace={isWorkspace(entry)} />
               {entry.kind === 'app' && <span>{entry.app.subtitle}</span>}
               {entry.kind === 'server' && <span>MCP server</span>}
@@ -635,7 +659,7 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {plugin && (
-              <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
+              <label className="flex items-center gap-2 text-caption text-muted-foreground">
                 {plugin.enabled ? 'On' : 'Off'}
                 <Toggle
                   on={plugin.enabled}
@@ -645,6 +669,7 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
               </label>
             )}
             {launchable && <SidebarButton entry={entry} />}
+            {launchable && <EverywhereButton entry={entry} />}
             {launchable && (
               <Button size="sm" onClick={() => openEntry(entry)}>
                 Open
@@ -653,9 +678,9 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
           </div>
         </div>
 
-        {description && <p className="-mt-2 text-[13px] leading-relaxed text-muted-foreground">{description}</p>}
+        {description && <p className="-mt-2 text-compact leading-relaxed text-muted-foreground">{description}</p>}
         {error && (
-          <p role="alert" className="text-[12px] break-words text-destructive">
+          <p role="alert" className="text-caption break-words text-status-danger">
             {error}
           </p>
         )}
@@ -663,7 +688,7 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
           <Problem title="Its backend didn’t load">{plugin.serverError}</Problem>
         )}
         {entry.kind === 'app' && entry.app.requiresInput && (
-          <p className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-[12.5px] text-muted-foreground">
+          <p className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-compact text-muted-foreground">
             Its tool has required arguments, which can’t be entered here yet. Use it from a thread instead.
           </p>
         )}
@@ -671,18 +696,18 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
         {plugin && (
           <>
             <Section title="Permissions">
-              <div className="flex flex-col overflow-hidden rounded-2xl border border-border text-[12.5px]">
+              <div className="flex flex-col overflow-hidden rounded-lg border border-border text-compact">
                 <Row label="Threads">List your threads, start one and send messages to it</Row>
                 {plugin.permissions.map((p) => (
                   <Row key={p} label={p === 'fs' ? 'Files' : p === 'cloud' ? 'Workspace files' : p === 'state' ? 'Network data' : p}>
                     {PERMISSIONS[p] ?? p}
                     {p === 'fs' && (
-                      <span className="mt-0.5 block font-mono text-[11.5px] break-all text-muted-foreground">
+                      <span className="mt-0.5 block font-mono text-caption break-all text-muted-foreground">
                         {plugin.root ?? 'No folder chosen yet'}
                       </span>
                     )}
                     {p === 'cloud' && (
-                      <span className="mt-0.5 block font-mono text-[11.5px] break-all text-muted-foreground">
+                      <span className="mt-0.5 block font-mono text-caption break-all text-muted-foreground">
                         {plugin.cloudRoot ? plugin.cloudRoot : 'The whole library'}
                       </span>
                     )}
@@ -692,10 +717,10 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
             </Section>
             {(plugin.server || plugin.serverApproved || plugin.staleApproval) && <BackendSection plugin={plugin} onError={setError} />}
             <Section title="Manage">
-              <div className="flex flex-col gap-1.5 rounded-2xl border border-border px-3.5 py-3 text-[12.5px] text-muted-foreground">
+              <div className="flex flex-col gap-1.5 rounded-lg border border-border px-3.5 py-3 text-compact text-muted-foreground">
                 <p>
                   Turning it off stops serving it and takes it out of the sidebar. To remove it, delete its folder{' '}
-                  <code className="font-mono text-[11.5px] break-all text-foreground">~/AgentArea/plugins/{plugin.id}</code>.
+                  <code className="font-mono text-caption break-all text-foreground">~/AgentArea/plugins/{plugin.id}</code>.
                 </p>
               </div>
             </Section>
@@ -703,8 +728,8 @@ function AppDetails({ entry, onStopped }: { entry: Entry; onStopped: (serverId: 
         )}
 
         {entry.kind === 'app' && entry.app.kind === 'cloud' && (
-          <Section title="Workspace" icon={<Cloud className="size-3.5" />}>
-            <div className="flex flex-col overflow-hidden rounded-2xl border border-border text-[12.5px]">
+          <Section title="Workspace" icon={<CloudMark className="size-3.5" />}>
+            <div className="flex flex-col overflow-hidden rounded-lg border border-border text-compact">
               <Row label="Server">{entry.app.subtitle}</Row>
               <Row label="Tool">
                 <span className="font-mono">{entry.app.toolName}</span>
@@ -734,12 +759,12 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 
 function Problem({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-3">
-      <p className="flex items-center gap-1.5 text-[12.5px] font-medium text-destructive">
+    <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-3">
+      <p className="flex items-center gap-1.5 text-compact font-medium text-status-danger">
         <AlertTriangle className="size-3.5" /> {title}
       </p>
       {children && (
-        <pre className="mt-1.5 max-h-48 overflow-auto text-[11px] whitespace-pre-wrap break-words text-destructive/90">{children}</pre>
+        <pre className="mt-1.5 max-h-48 overflow-auto text-meta whitespace-pre-wrap break-words text-status-danger/90">{children}</pre>
       )}
     </div>
   );
@@ -822,33 +847,33 @@ function ServerSection({ server, onStopped, onRemoved }: { server: LocalServer; 
     >
       <div className="flex flex-col gap-3">
         {(error || actionError) && <Problem title={actionError ?? 'The server failed'}>{error}</Problem>}
-        <div className="flex flex-col overflow-hidden rounded-2xl border border-border text-[12.5px]">
+        <div className="flex flex-col overflow-hidden rounded-lg border border-border text-compact">
           <Row label="Status">
-            <span className="flex items-center gap-1.5">
-              <StateDot state={state} /> {STATE_LABEL[state]} · {server.name}
-            </span>
+            <StatusIndicator kind={STATE_KIND[state]}>
+              {STATE_LABEL[state]} · {server.name}
+            </StatusIndicator>
           </Row>
           <Row label={server.url ? 'URL' : 'Command'}>
-            <span className="font-mono text-[11.5px] break-all">{server.url ?? [server.command, ...server.args].join(' ')}</span>
+            <span className="font-mono text-caption break-all">{server.url ?? [server.command, ...server.args].join(' ')}</span>
           </Row>
           {server.env && Object.keys(server.env).length > 0 && (
             <Row label="Environment">
-              <span className="font-mono text-[11.5px] break-all">{Object.keys(server.env).join(', ')}</span>
+              <span className="font-mono text-caption break-all">{Object.keys(server.env).join(', ')}</span>
             </Row>
           )}
           <Row label="Source">{source}</Row>
         </div>
         {tools && (
           <div>
-            <h3 className="mb-1.5 px-1 text-[12px] font-medium text-muted-foreground">
+            <h3 className="mb-1.5 px-1 text-caption font-medium text-muted-foreground">
               Tools · {appNames.size ? `${appNames.size} with a UI` : 'no UI'}
             </h3>
-            <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-2xl border border-border">
+            <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border">
               {tools.map((t) => (
-                <li key={t.name} className="flex items-center gap-2 px-3.5 py-1.5 text-[12px]">
+                <li key={t.name} className="flex items-center gap-2 px-3.5 py-1.5 text-caption">
                   <span className="min-w-0 flex-1 truncate font-mono">{t.name}</span>
                   {appNames.has(t.name) && (
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                    <Badge variant="secondary" className="px-1.5 py-0 text-meta">
                       App
                     </Badge>
                   )}
@@ -903,13 +928,13 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
     >
       <div className="flex flex-col gap-3">
         {attention && !plugin.serverError && (
-          <p className="flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3.5 py-2.5 text-[12.5px] text-amber-700 dark:text-amber-500">
+          <p className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-3.5 py-2.5 text-compact text-foreground">
             <ShieldQuestion className="size-3.5 shrink-0" /> {attention}
           </p>
         )}
-        <div className="flex flex-col overflow-hidden rounded-2xl border border-border text-[12.5px]">
+        <div className="flex flex-col overflow-hidden rounded-lg border border-border text-compact">
           <Row label="Where it runs">
-            <div role="radiogroup" aria-label="Where the backend runs" className="flex w-fit rounded-md border border-border p-0.5 text-[12px]">
+            <div role="radiogroup" aria-label="Where the backend runs" className="flex w-fit rounded-md border border-border p-0.5 text-caption">
               {PLACEMENTS.map((p) => (
                 <button
                   key={p.mode}
@@ -920,7 +945,7 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
                   onClick={() => run(() => setPluginPlacement(plugin.id, p.mode))}
                   className={cn(
                     'rounded px-2 py-0.5 transition-colors disabled:opacity-40',
-                    mode === p.mode ? 'bg-foreground text-background' : 'hover:bg-accent',
+                    mode === p.mode ? 'bg-accent text-foreground' : 'hover:bg-accent',
                   )}
                 >
                   {p.label}
@@ -932,7 +957,7 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
             <Row label="Now">
               <span className="flex flex-col gap-1">
                 <Badge variant={status.resolved === 'unavailable' ? 'destructive' : 'secondary'} className="gap-1">
-                  {status.resolved === 'cloud' ? <Cloud /> : status.resolved === 'local' ? <Laptop /> : null}
+                  {status.resolved === 'cloud' ? <CloudMark /> : status.resolved === 'local' ? <Laptop /> : null}
                   {status.resolved === 'cloud' ? 'Runs in the workspace' : status.resolved === 'local' ? 'Runs on this device' : 'Unavailable'}
                 </Badge>
                 {status.reason && <span className="text-muted-foreground">{status.reason}</span>}
@@ -945,7 +970,7 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
           </Row>
         </div>
         {review && (
-          <div className="flex flex-col gap-1.5 rounded-2xl border border-border bg-muted/40 p-3.5 text-xs">
+          <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/40 p-3.5 text-caption">
             <p className="text-muted-foreground">
               Allowing runs exactly this version: a read-only copy of the app’s folder as shown here. Later changes to the folder
               don't run until you review and allow them.
@@ -971,7 +996,7 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
                   </>
                 )}
                 {review.warnings.map((w) => (
-                  <span key={w} className="text-destructive">
+                  <span key={w} className="text-status-danger">
                     {w}
                   </span>
                 ))}
@@ -989,7 +1014,7 @@ function BackendSection({ plugin, onError }: { plugin: Plugin; onError: (e: stri
                   when it appears).
                 </span>
               ))}
-            {review.problem && <span className="text-destructive">Can't be allowed: {review.problem}</span>}
+            {review.problem && <span className="text-status-danger">Can't be allowed: {review.problem}</span>}
             <div className="mt-1 flex gap-2">
               <Button
                 size="xs"

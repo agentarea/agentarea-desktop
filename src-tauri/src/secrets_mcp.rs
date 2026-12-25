@@ -19,16 +19,17 @@
 //! in the cloud, behind one stable URL; bearer tokens are bound to one plugin
 //! (`issue_plugin_token`).
 //!
-//! And `/proxy/agentarea/<secret>`: a thread's AgentArea client MCP endpoint,
+//! And `/proxy/agentarea`: a thread's AgentArea client MCP endpoint,
 //! forwarded with the app's live access token (`register_proxy`). Agent
-//! processes live for hours and the token for one, so the CLIs get this URL —
-//! its random path segment is the only credential they hold — and every
+//! processes live for hours and the token for one, so the CLIs get this URL
+//! and a bearer token of the thread's own, which works only here. Every
 //! request goes upstream as `Authorization: Bearer <current token>`.
 //! Responses (JSON or SSE) are streamed through as they arrive.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -157,7 +158,7 @@ struct Inner {
     handles: Mutex<Handles>,
     /// `/data` bearer token → that turn's data state
     data_turns: Mutex<HashMap<String, Arc<DataTurn>>>,
-    /// `/proxy/agentarea/<secret>` → where it goes
+    /// bearer token for `/proxy/agentarea` → where it goes
     proxies: Mutex<HashMap<String, ProxyRoute>>,
     /// `/plugins/<id>/mcp` bearer token → who holds it
     plugin_tokens: Mutex<HashMap<String, Arc<GatewayCaller>>>,
@@ -169,8 +170,9 @@ struct Inner {
 struct ProxyRoute {
     upstream: String,
     api_base: String,
-    /// used only when the app has no live token for `api_base`
-    token: String,
+    /// the user the process runs for (`data_mcp::current_token`)
+    account: Option<String>,
+    lost: Arc<AtomicBool>,
 }
 
 /// The running server; managed as Tauri state.
@@ -211,6 +213,8 @@ impl Drop for DataToken {
 /// A bearer token for one plugin's gateway; revoked when dropped.
 pub struct PluginToken {
     mcp: SecretsMcp,
+    /// see `runners::Guards::lost`
+    pub lost: Arc<AtomicBool>,
     pub token: String,
 }
 
@@ -225,8 +229,11 @@ impl Drop for PluginToken {
 /// A proxy route for one agent process; removed when dropped.
 pub struct ProxyToken {
     mcp: SecretsMcp,
-    secret: String,
+    /// the bearer token it opens with
+    pub secret: String,
     pub url: String,
+    /// see `runners::Guards::lost`
+    pub lost: Arc<AtomicBool>,
 }
 
 impl Drop for ProxyToken {
@@ -286,17 +293,20 @@ impl SecretsMcp {
     }
 
     /// A local URL that forwards to `upstream` (a client MCP endpoint under
-    /// `api_base`) with the live access token; `token` is the fallback.
-    pub fn register_proxy(&self, upstream: &str, api_base: &str, token: &str) -> ProxyToken {
+    /// `api_base`) with `account`'s live access token, no one else's. It opens
+    /// with the route's own secret as the bearer token, never part of the URL:
+    /// Codex gets that in its arguments, which every local process can read.
+    pub fn register_proxy(&self, upstream: &str, api_base: &str, account: Option<&str>) -> ProxyToken {
         let secret = new_token();
+        let lost = Arc::new(AtomicBool::new(false));
         if let Ok(mut p) = self.inner.proxies.lock() {
             p.insert(
                 secret.clone(),
-                ProxyRoute { upstream: upstream.into(), api_base: api_base.into(), token: token.into() },
+                ProxyRoute { upstream: upstream.into(), api_base: api_base.into(), account: account.map(String::from), lost: lost.clone() },
             );
         }
-        let url = format!("http://127.0.0.1:{}/proxy/agentarea/{secret}", self.port);
-        ProxyToken { mcp: self.clone(), secret, url }
+        let url = format!("http://127.0.0.1:{}/proxy/agentarea", self.port);
+        ProxyToken { mcp: self.clone(), secret, url, lost }
     }
 
     /// A plugin backend's stable gateway URL.
@@ -319,10 +329,11 @@ impl SecretsMcp {
 
     fn plugin_token(&self, caller: GatewayCaller) -> PluginToken {
         let token = new_token();
+        let lost = caller.lost.clone();
         if let Ok(mut t) = self.inner.plugin_tokens.lock() {
             t.insert(token.clone(), Arc::new(caller));
         }
-        PluginToken { mcp: self.clone(), token }
+        PluginToken { mcp: self.clone(), token, lost }
     }
 
     pub fn issue_token(&self, thread: &str) -> TurnToken {
@@ -572,20 +583,53 @@ fn proxy(inner: &Inner, req: &HttpRequest, w: &mut impl Write, close: bool) -> R
         Some((p, q)) => (p, Some(q)),
         None => (req.path.as_str(), None),
     };
-    let secret = path.strip_prefix("/proxy/agentarea/").unwrap_or("");
+    if path != "/proxy/agentarea" {
+        return Err(Some((404, "not found".into())));
+    }
+    let secret = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
     let route = inner.proxies.lock().ok().and_then(|p| p.get(secret).cloned());
     let Some(route) = route else {
-        return Err(Some((404, "not found".into())));
+        return Err(Some((401, "missing or unknown bearer token".into())));
     };
-    let token = data_mcp::live_token(&route.api_base, &route.token);
+    let Some(token) = data_mcp::current_token(&route.api_base, route.account.as_deref()) else {
+        return signed_out(req, w, close, &route.lost);
+    };
     forward(&route.upstream, query, &token, req, w, close, None)
+}
+
+/// The answer to an agent whose account isn't signed in now. Not a 401: the
+/// CLIs then show an error of their own, which doesn't say what to do. A CLI
+/// refused while it connects doesn't try again, so `lost` is set.
+fn signed_out(req: &HttpRequest, w: &mut impl Write, close: bool, lost: &AtomicBool) -> Result<(), Option<(u16, String)>> {
+    if req.method != "POST" {
+        return Err(Some((405, "method not allowed".into())));
+    }
+    let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    if !msg.is_object() {
+        return Err(Some((400, data_mcp::SIGNED_OUT.into())));
+    }
+    let id = &msg["id"];
+    let reply = match msg["method"].as_str() {
+        _ if id.is_null() => None,
+        Some("tools/call") => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {
+            "content": [{ "type": "text", "text": data_mcp::SIGNED_OUT }], "isError": true,
+        }})),
+        Some(method) => {
+            if method == "initialize" || method.ends_with("/list") {
+                lost.store(true, Ordering::Relaxed);
+            }
+            Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": data_mcp::SIGNED_OUT } }))
+        }
+        None => None,
+    };
+    write_response(w, if reply.is_some() { 200 } else { 202 }, reply.as_ref(), close).map_err(|_| None)
 }
 
 /// `/plugins/<id>/mcp`: the plugin's backend wherever it runs for this caller
 /// (an agent's pinned placement, else the current one). Local: the JSON-RPC
 /// message goes to its stdio server (plain JSON back; GET/DELETE are 405 and
 /// start nothing). Cloud: the request is streamed to the platform's proxy for
-/// the instance with the app's live token; signed out, nothing goes. A
+/// the instance with the live token of the account it was placed for; signed out, nothing goes. A
 /// caller's session moved to another route gets 404 (initialize again).
 /// Agents' answers pass the vault redactor.
 fn plugin_gateway(inner: &Inner, req: &HttpRequest, w: &mut impl Write, close: bool) -> Result<(), Option<(u16, String)>> {
@@ -619,8 +663,10 @@ fn plugin_gateway(inner: &Inner, req: &HttpRequest, w: &mut impl Write, close: b
         return Err(Some((404, "the backend moved (placement or workspace changed); initialize a new session".into())));
     }
     match target {
-        Target::Cloud { url, api_base, .. } => {
-            let token = data_mcp::current_token(&api_base).ok_or(Some((401, "not signed in to AgentArea".to_string())))?;
+        Target::Cloud { url, api_base, account, .. } => {
+            let Some(token) = data_mcp::current_token(&api_base, account.as_deref()) else {
+                return if caller.pin.is_some() { signed_out(req, w, close, &caller.lost) } else { Err(Some((401, "not signed in to AgentArea".into()))) };
+            };
             forward(&url, query, &token, req, w, close, caller.redactor.as_ref())
         }
         Target::Local { data_dir } => {
@@ -1305,7 +1351,7 @@ mod tests {
         }
     }
 
-    /// `/proxy/agentarea/<secret>`: the CLI's request goes upstream with the
+    /// `/proxy/agentarea`: the CLI's request goes upstream with the
     /// app's live token (not whatever the CLI sent), Mcp-Session-Id passes both
     /// ways, SSE events arrive one by one, and a renewed token is used at once.
     #[test]
@@ -1315,15 +1361,17 @@ mod tests {
         let mcp = SecretsMcp::start(vault).unwrap();
         let (port, seen, go) = sse_upstream(2);
         let api_base = format!("http://127.0.0.1:{port}");
-        data_mcp::set_cloud_token(api_base.clone(), Some("live-1".into()));
-        let route = mcp.register_proxy(&format!("{api_base}/client-mcp/c1"), &api_base, "stale-start-token");
+        data_mcp::set_cloud_token(api_base.clone(), Some("ann".into()), Some("live-1".into()));
+        let route = mcp.register_proxy(&format!("{api_base}/client-mcp/c1"), &api_base, Some("ann"));
         let (addr, path) = route.url.trim_start_matches("http://").split_once('/').unwrap();
         let (addr, path) = (addr.to_string(), format!("/{path}"));
 
+        assert!(!route.url.contains(&route.secret), "the URL goes into Codex's arguments");
+        let secret = route.secret.clone();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let request = |extra: &str| {
             format!(
-                "POST {path}?probe=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer from-the-cli\r\nCookie: c=d\r\nMcp-Session-Id: sess-41\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+                "POST {path}?probe=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {secret}\r\nCookie: c=d\r\nMcp-Session-Id: sess-41\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
                 body.len()
             )
         };
@@ -1333,7 +1381,7 @@ mod tests {
         read_until(&mut s, &mut got, "\"n\":1");
         assert!(!got.contains("\"n\":2"), "second event not sent yet: {got}");
         let up = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(up.auth, "Bearer live-1", "live token, not the CLI's or the stale one");
+        assert_eq!(up.auth, "Bearer live-1", "live token, not the CLI's");
         assert_eq!(up.session, "sess-41");
         assert_eq!(up.path, "/client-mcp/c1?probe=1");
         assert_eq!(up.body, body);
@@ -1348,8 +1396,31 @@ mod tests {
         assert!(!head.contains("www-authenticate") && !head.contains("set-cookie"), "{head}");
         assert!(got.contains("\"n\":2"));
 
-        // The frontend renews the token; the next request carries the new one.
-        data_mcp::set_cloud_token(api_base.clone(), Some("live-2".into()));
+        // Signed out, or someone else signed in: a call is answered here and
+        // goes nowhere.
+        let tool = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"x"}}"#;
+        let ask = |to: &ProxyToken, body: &str| {
+            let (status, reply) = post(&to.url, Some(&to.secret), "POST", body);
+            (status, serde_json::from_str::<Value>(&reply).unwrap_or_default())
+        };
+        for (account, token) in [(None, None), (Some("ben"), Some("ben-1")), (None, Some("whose"))] {
+            data_mcp::set_cloud_token(api_base.clone(), account.map(String::from), token.map(String::from));
+            let (status, reply) = ask(&route, tool);
+            assert!(status == 200 && reply["id"] == 7 && reply["result"]["isError"] == true, "{status} {reply}");
+            assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("isn't signed in"), "{reply}");
+            assert!(!route.lost.swap(false, Ordering::Relaxed), "a refused call costs no tools");
+            let (status, reply) = ask(&route, body);
+            assert!(status == 200 && reply["error"]["message"].as_str().unwrap().contains("isn't signed in"), "{status} {reply}");
+            assert!(route.lost.swap(false, Ordering::Relaxed), "no tool list: the process has to start again");
+            assert_eq!(post(&route.url, Some(&secret), "POST", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0, 202);
+            assert_eq!(post(&route.url, Some(&secret), "GET", "").0, 405);
+            let unknown = mcp.register_proxy(&format!("{api_base}/client-mcp/c1"), &api_base, None);
+            assert_eq!(ask(&unknown, tool).1["result"]["isError"], true, "no account is no match");
+        }
+        assert!(seen.try_recv().is_err(), "nothing reached AgentArea");
+
+        // Back, with a renewed token: the next request carries the new one.
+        data_mcp::set_cloud_token(api_base.clone(), Some("ann".into()), Some("live-2".into()));
         let mut s = TcpStream::connect(&addr).unwrap();
         s.write_all(request("Connection: close\r\n").as_bytes()).unwrap();
         let mut got = String::new();
@@ -1359,13 +1430,15 @@ mod tests {
         read_until(&mut s, &mut got, "0\r\n\r\n");
 
         // Unknown or dropped routes are gone; other methods aren't forwarded.
-        let bogus = format!("http://{addr}/proxy/agentarea/nope");
+        let bogus = format!("http://{addr}/proxy/agentarea/{secret}");
         assert_eq!(post(&bogus, None, "POST", body).0, 404);
-        assert_eq!(post(&route.url, None, "PUT", body).0, 405);
+        assert_eq!(post(&route.url, None, "POST", body).0, 401);
+        assert_eq!(post(&route.url, Some("nope"), "POST", body).0, 401);
+        assert_eq!(post(&route.url, Some(&secret), "PUT", body).0, 405);
         let url = route.url.clone();
         drop(route);
-        assert_eq!(post(&url, None, "POST", body).0, 404, "route removed with its process");
-        data_mcp::set_cloud_token(api_base, None);
+        assert_eq!(post(&url, Some(&secret), "POST", body).0, 401, "route removed with its process");
+        data_mcp::set_cloud_token(api_base, None, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

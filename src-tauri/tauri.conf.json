@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AgentArea",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "identifier": "com.jamakase.agentarea-desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -18,7 +18,8 @@
         "minWidth": 760,
         "minHeight": 480,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 18, "y": 25 }
       }
     ],
     "security": {
@@ -36,6 +37,9 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "shortDescription": "Run Claude Code and Codex with AgentArea tools, or delegate to cloud agents",
     "createUpdaterArtifacts": true
   },
