@@ -47,6 +47,8 @@ export interface Message {
   failed?: boolean;
   /** tool messages of the cloud: the connection it went through */
   server?: { id?: string; name?: string };
+  /** tool messages of the cloud: it cost something, but AgentArea couldn't learn how much */
+  unpriced?: boolean;
   /** cloud threads: the event of the task's log it came from */
   eventId?: string;
   /** cloud threads: a question the task itself waits on; AgentArea knows whether it still does */

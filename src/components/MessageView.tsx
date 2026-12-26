@@ -171,6 +171,11 @@ export function ApprovalActions({ approval, compact, keys, decide: by }: { appro
           Allow for session
         </Button>
       )}
+      {approval.can_thread && approval.change?.text === undefined && (
+        <Button size={size} variant="outline" title="Works in this thread’s folder on its own, in a sandbox; still asks to go outside it" disabled={busy || !read} onClick={decide('allow_thread')}>
+          Allow in this thread
+        </Button>
+      )}
       <Button size={size} variant="outline" disabled={busy} onClick={decide('deny')}>
         Deny {keys && <KeyHint>⌘⌫</KeyHint>}
       </Button>

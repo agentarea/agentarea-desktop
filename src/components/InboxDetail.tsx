@@ -4,12 +4,15 @@ import { AgentLine, ThisMac, WorkspaceMark } from '@/components/AgentMark';
 import { AgentSays, ApprovalBody, RawName } from '@/components/ApprovalBody';
 import { ReadBox } from '@/components/ReadBox';
 import { day, exactTime } from '@/components/format';
+import { BudgetStop, isBudgetStop } from '@/components/BudgetStop';
 import { Composer } from '@/components/Composer';
+import { CostChip } from '@/components/CostChip';
 import { Hint } from '@/components/InboxKeys';
 import { DropOverlay, useDropOver } from '@/components/DropZone';
 import { openExternal } from '@/components/FileChip';
 import { Markdown } from '@/components/Markdown';
 import { ApprovalActions } from '@/components/MessageView';
+import { SaveTaskButton } from '@/components/SaveTask';
 import { ShareButton } from '@/components/ShareDialog';
 import { PanelToggle, SidePanelDock } from '@/components/SidePanel';
 import { BrowserLinks, BrowserOffer } from '@/components/TaskBrowser';
@@ -31,10 +34,11 @@ import { sameAccount } from '@/lib/account';
 import { taskTitle, threadTitle } from '@/lib/names';
 import { useApprovalCard } from '@/lib/approvalCards';
 import { approvalFacts, cloudSays, speaker } from '@/lib/approvalFacts';
-import { goUp, stayAt } from '@/lib/history';
+import { stayAt, useHistory } from '@/lib/history';
 import { answerOpen, flow, replyReady, slots, tell, useSlot } from '@/lib/inboxKeys';
 import { giveBack, takeUp, useKept } from '@/lib/kept';
 import type { Approval, Decision } from '@/lib/local';
+import type { TasksPlace } from '@/lib/tasks';
 import { howOften, isStopped, markSeen, removeStopped, runsLike, useRemoving } from '@/lib/stopped';
 import { useWasRead } from '@/lib/reading';
 import { appOf, heading, whatHappened, type App } from '@/lib/whatHappened';
@@ -80,7 +84,7 @@ function Header({ title, full, of, who, status, actions, onClose }: { title: str
   );
 }
 
-const STATUS: Record<string, [StatusKind, string]> = {
+export const STATUS: Record<string, [StatusKind, string]> = {
   completed: ['done', 'Completed'],
   failed: ['failed', 'Failed'],
   blocked: ['failed', 'Stopped'],
@@ -257,7 +261,7 @@ function Thread({ item, onClose, onOpenFull }: { item: Beside; onClose: () => vo
     tell({ text: 'Dismissed', action: { label: 'Undo', run: () => unsettle(thread, { readCount, asks }) } });
   };
   const removable = stopped ? !leaving : !waiting && !approving && !running && session.asks === session.messages.length;
-  const leave = () => (flow.leave ? flow.leave(remove) : (remove(), goUp('inbox')));
+  const leave = () => (flow.leave ? flow.leave(remove) : (remove(), onClose()));
   // What the note asks for is decided right here.
   const shown = waiting ? { ...session, messages: session.messages.filter((m) => m.role !== 'note' || !m.text.endsWith('Decide in the Inbox.')) } : session;
   const web = session.runner === 'cloud' && session.resumeId ? webPage(item.of, session.resumeId) : null;
@@ -274,11 +278,17 @@ function Thread({ item, onClose, onOpenFull }: { item: Beside; onClose: () => vo
             <ThisMac runner={session.runner} cwd={session.cwd} />
           </>
         }
-        status={known && <StatusIndicator kind={kind}>{label}</StatusIndicator>}
+        status={
+          <>
+            {known && <StatusIndicator kind={kind}>{label}</StatusIndicator>}
+            <CostChip session={session} />
+          </>
+        }
         actions={
           <>
             {removable && !stopped && <Tool icon={ListX} name="Dismiss: takes it out of the inbox (E)" onClick={leave} />}
             {web && <Tool icon={ArrowUpRight} name="Open in AgentArea" onClick={() => void openExternal(web)} />}
+            <SaveTaskButton session={session} of={item.of} />
             <ShareButton session={shown} iconOnly className="h-6 px-1.5" />
             <Button variant="outline" size="xs" onClick={() => onOpenFull(session.id)}>
               Open in workspace
@@ -353,7 +363,7 @@ function Runs({ runs, open, of }: { runs: CloudInboxItem[]; open: string; of: st
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="max-h-80 overflow-y-auto">
         {runs.map((r, i) => (
-          <DropdownMenuItem key={r.taskId} aria-current={r.taskId === open || undefined} className={cn(r.taskId === open && 'font-medium')} onSelect={() => stayAt('inbox', { kind: 'cloud', item: r, of } satisfies InboxSelection)}>
+          <DropdownMenuItem key={r.taskId} aria-current={r.taskId === open || undefined} className={cn(r.taskId === open && 'font-medium')} onSelect={() => stayAtRun(r, of)}>
             {exactTime(r.createdAt)}
             {i === 0 && <span className="text-muted-foreground">latest</span>}
           </DropdownMenuItem>
@@ -467,6 +477,7 @@ function Waiting({ item, of, workspace, session, reason, web, runs, onRemove, on
       </Decide>
     );
   if (item.status === 'waiting_for_input') return <Question item={item} of={of} session={session} web={web} />;
+  if (isBudgetStop(item)) return <BudgetStop item={item} onDone={onDone} />;
   if (item.status === 'waiting_for_continuation') return <LimitReached item={item} reason={reason} onDone={onDone} />;
   return <Stopped item={item} of={workspace} reason={reason} web={web} runs={runs} onRemove={onRemove} onDone={onDone} />;
 }
@@ -583,6 +594,10 @@ function Reason({ children }: { children: ReactNode }) {
   );
 }
 
+/** Another run, on the page this one is open on. */
+const stayAtRun = (run: CloudInboxItem, of: string) =>
+  useHistory.getState().view === 'tasks' ? stayAt('tasks', { tab: 'runs', run } satisfies TasksPlace) : stayAt('inbox', { kind: 'cloud', item: run, of } satisfies InboxSelection);
+
 /** What failed for one and the same cause; one of them is open. */
 function FailedRuns({ runs, open, of }: { runs: CloudInboxItem[]; open: string; of: string }) {
   const { times, when } = howOften(runs);
@@ -598,7 +613,7 @@ function FailedRuns({ runs, open, of }: { runs: CloudInboxItem[]; open: string; 
               type="button"
               aria-current={r.taskId === open || undefined}
               title={r.description.slice(0, 600)}
-              onClick={() => r.taskId !== open && stayAt('inbox', { kind: 'cloud', item: r, of } satisfies InboxSelection)}
+              onClick={() => r.taskId !== open && stayAtRun(r, of)}
               className={cn('flex h-7 w-full items-center gap-2 rounded-sm px-1.5 text-left text-compact outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset', r.taskId === open && 'bg-accent')}
             >
               <span className="min-w-0 flex-1 truncate">{taskTitle(r)}</span>

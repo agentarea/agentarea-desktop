@@ -31,10 +31,10 @@ const slugs = new Map<string, string>();
 /**
  * The API names the workspace in the path only (`/v1/workspaces/{slug}/...`;
  * the old X-AgentArea-Workspace header is retired and ignored). Every `/v1/...`
- * call except the workspace list itself and `/v1/me/` is scoped to the active workspace.
+ * call except the workspace list itself, `/v1/me/` and `/v1/pricing/` is scoped to the active workspace.
  */
 function scoped(path: string): string {
-  if (!workspaceRef || !path.startsWith('/v1/') || path.startsWith('/v1/me/') || path === '/v1/workspaces' || path.startsWith('/v1/workspaces/') || path.startsWith('/v1/workspaces?'))
+  if (!workspaceRef || !path.startsWith('/v1/') || path.startsWith('/v1/me/') || path.startsWith('/v1/pricing/') || path === '/v1/workspaces' || path.startsWith('/v1/workspaces/') || path.startsWith('/v1/workspaces?'))
     return path;
   const slug = slugs.get(workspaceRef) ?? workspaceRef;
   return `/v1/workspaces/${encodeURIComponent(slug)}${path.slice(3)}`;
@@ -471,6 +471,8 @@ export interface CloudInboxItem {
   agentVersion?: number | null;
   /** what it failed for is over: the agent's model has worked since */
   causeOver?: boolean;
+  /** which limit a task stopped at */
+  failureReason?: string | null;
   /** failed ones: why, without credentials; not to be shown as anything but text */
   error?: string | null;
   /** held calls: what exactly would run, and why it is held */
@@ -534,7 +536,7 @@ async function withNames(items_: CloudInboxItem[]): Promise<CloudInboxItem[]> {
   });
 }
 
-const taskItem = (t: any, workspaceId: string | null = null, workspaceSlug: string | null = null): CloudInboxItem => ({
+export const taskItem = (t: any, workspaceId: string | null = null, workspaceSlug: string | null = null): CloudInboxItem => ({
   kind: 'task',
   taskId: String(t.id),
   workspaceId,
@@ -548,6 +550,7 @@ const taskItem = (t: any, workspaceId: string | null = null, workspaceSlug: stri
   escalationTool: t.escalation_tool_name ?? null,
   createdBy: t.created_by ? String(t.created_by) : null,
   ...(t.status === 'failed' && { error: errorOf(t) }),
+  ...(t.status === 'waiting_for_continuation' && { failureReason: t.failure_reason ? String(t.failure_reason) : null }),
   agentVersion: typeof t.agent_version === 'number' ? t.agent_version : null,
   ...startedBy(t),
 });
@@ -873,6 +876,13 @@ export interface StreamEvent {
   /** what kind of source it came through (`telegram`, `rss`), and which of the stream's */
   sourceType: string | null;
   sourceId: string | null;
+  /** what a row says, where the server read it off the body; undefined: it doesn't do that */
+  title?: string | null;
+  text?: string | null;
+  /** the sender by name */
+  senderName?: string | null;
+  /** the site its feed source reads */
+  host?: string | null;
 }
 
 const EVENT_PAGES = 5;
@@ -924,6 +934,79 @@ export async function pageEvents(
   if (q.before !== undefined) params.set('before', String(q.before));
   const got = await (await apiFetch(`${place}/streams/events?${params}`)).json();
   return { events: (got.events ?? []).map(toEvent), older: got.next_before ?? null };
+}
+
+/** Servers known to have /v1/me/events and /v1/me/alerts, or not to; the first answer to either tells. */
+const hasMine = new Map<string, boolean>();
+const deciding = new Map<string, Promise<void>>();
+
+/** One of the two; null where the server doesn't have them. */
+async function getMine(path: string): Promise<any | null> {
+  const server = config.apiBaseUrl;
+  await deciding.get(server);
+  if (hasMine.get(server) === false) return null;
+  const answer = inTime(apiRequest(path));
+  // Any other failure says nothing about it: the next one asks again.
+  const told = answer.then((res) => void ((res.ok || res.status === 404) && hasMine.set(server, res.ok)), () => {});
+  if (!hasMine.has(server)) {
+    deciding.set(server, told);
+    void told.then(() => deciding.get(server) === told && deciding.delete(server));
+  }
+  const res = await answer;
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${path.split('?')[0]} failed (${res.status})`);
+  return res.json();
+}
+
+/** An event of any workspace, and the stream it is in. */
+export interface MyEvent {
+  of: string;
+  stream: StreamInfo;
+  event: StreamEvent;
+}
+const toMine = (x: any): MyEvent => ({
+  of: String(x.workspace_id),
+  stream: { id: String(x.stream.id), name: String(x.stream.name), sourceTypes: Array.isArray(x.stream.source_types) ? x.stream.source_types.map(String) : [] },
+  event: { ...toEvent(x.event), title: said(x.event.title), text: said(x.event.text), senderName: words(x.event.sender_name), host: words(x.event.source_host) },
+});
+/** Its text goes to agents as well. */
+const said = (v: unknown) => (typeof v === 'string' ? cleanText(v) : null);
+/** Workspaces the answer is not about, and why, in the words of the requests for one: `isDenied`. */
+const missingOf = (got: any) =>
+  new Map<string, string>((got.missing ?? []).map((m: any) => [String(m.workspace_id), m.reason === 'no_access' ? 'its events are not yours to read (403)' : 'the server could not read its events now']));
+
+/** More streams than this don't fit in one address. */
+export const MOST_WATCHED = 100;
+export interface MyAlert extends MyEvent {
+  times: number;
+  first: number;
+  /** sequence of the resolution before it, or 0 */
+  since: number;
+}
+/** GET /v1/me/alerts: what is open in every workspace, or in one; of the `watched` streams every event counts. Null where the server doesn't have it. */
+export async function listMyAlerts(q: { since: string; watched: string[]; workspace?: string }): Promise<{ alerts: MyAlert[]; truncated: boolean; missing: Map<string, string> } | null> {
+  const params = new URLSearchParams({ since: q.since, limit: '500' });
+  if (q.workspace) params.set('workspace', q.workspace);
+  for (const id of q.watched) params.append('watched_stream_id', id);
+  const got = await getMine(`/v1/me/alerts?${params}`);
+  return got && {
+    alerts: (got.alerts ?? []).map((a: any): MyAlert => ({ ...toMine(a), times: Number(a.times), first: Date.parse(a.first_at), since: Number(a.resolved_sequence) })),
+    truncated: !!got.truncated,
+    missing: missingOf(got),
+  };
+}
+
+/** GET /v1/me/events: a page of every workspace's events together, or of one's. Null where the server doesn't have it. */
+export async function pageMyEvents(
+  q: { workspace: string | null; stream: string | null; kind: string | null; platform: boolean; limit: number; before?: number },
+): Promise<{ events: MyEvent[]; older: number | null; missing: Map<string, string> } | null> {
+  const params = new URLSearchParams({ limit: String(q.limit), platform: String(q.platform) });
+  if (q.workspace) params.set('workspace', q.workspace);
+  if (q.stream) params.set('stream_id', q.stream);
+  if (q.kind) params.set('kind', q.kind);
+  if (q.before !== undefined) params.set('before', String(q.before));
+  const got = await getMine(`/v1/me/events?${params}`);
+  return got && { events: (got.events ?? []).map(toMine), older: got.next_before ?? null, missing: missingOf(got) };
 }
 
 /** What the sender sent; its request headers are left out. */

@@ -51,6 +51,7 @@ export function whyNotSent(e: unknown, workspace: string, starts: boolean): NotS
     const now = new Date();
     return say(`${/^Agent /.test(String(body.detail ?? body.error)) ? 'This agent' : workspace} has reached its monthly limit until ${day(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))}`);
   }
+  if ([body.error_type, body.code].includes('policy_validation_error')) return say('The policy doesn’t allow this limit any more. Look at it and send again');
   const reset = resetOf(body);
   if (/credit|balance|funds/.test(kind) || (status === 402 && !reset)) return say(`${workspace} has no balance left`);
   if (reset && (status === 402 || status === 429 || !status)) return say(`${workspace} has reached its limit until ${exactTime(reset)}`);

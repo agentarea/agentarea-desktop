@@ -2,14 +2,16 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { Dialog } from 'radix-ui';
-import { Bot, CircleCheck, ExternalLink, Loader2, X } from 'lucide-react';
+import { Bot, CircleCheck, ExternalLink, Loader2, Users, X } from 'lucide-react';
 import { EntityIcon } from '@/components/EntityIcon';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { alreadyInstalled, bundlePage, BundleBlocked, installBundle, type Bundle, type Installed } from '@/lib/bundles';
+import type { BundleRules, RuleRow } from '@/lib/bundleRules';
 import { webAppUrl } from '@/lib/config';
 import { useAppStore } from '@/store';
 import type { CatalogItem } from '@/data';
+import { cn } from '@/lib/utils';
 
 export const useBundleDialog = create<{
   bundle: Bundle | null;
@@ -161,7 +163,7 @@ function Body({ bundle, slug, signedIn, onAgent }: { bundle: Bundle; slug?: stri
             {bundle.skills.length > 0 && <Part title="Skills">{bundle.skills.join(', ')}</Part>}
             <Lines title="Schedules" items={bundle.schedules} />
             <Lines title="Channels" items={bundle.channels} />
-            <Lines title="Limits" items={bundle.limits} />
+            <Rules rules={bundle.rules} place={slug && webAppUrl('') !== null ? `/w/${encodeURIComponent(slug)}/policies` : null} />
           </div>
           <div className="flex flex-col gap-2 border-t border-border px-5 py-3">
             {error && (
@@ -215,6 +217,75 @@ function Lines({ title, items }: { title: string; items: string[] }) {
         ))}
       </ul>
     </Part>
+  );
+}
+
+/** What needs a yes, what is capped, what is never done. */
+function Rules({ rules, place }: { rules: BundleRules; place?: string | null }) {
+  const { asks, caps, never, others } = rules;
+  if (!asks.length && !caps.length && !never.length && !others.length) return null;
+  return (
+    <Part title="Rules">
+      <div className="flex flex-col gap-3">
+        <RuleGroup title="Asks someone in the workspace first" hint="Whoever started the run, or an admin of the workspace, can approve it" rows={asks} />
+        <RuleGroup title="Spending and usage" rows={caps} values />
+        <RuleGroup title="Never" rows={never} />
+        {others.length > 0 && (
+          <ul className="flex flex-col gap-1">
+            {others.map((x) => (
+              <li key={x.text}>{x.text}</li>
+            ))}
+          </ul>
+        )}
+        {place && (
+          <p className="text-[12px]/[16px] text-muted-foreground">
+            An admin can change these after installing, in{' '}
+            <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => void openWeb(place)}>
+              Policies
+            </button>
+            .
+          </p>
+        )}
+      </div>
+    </Part>
+  );
+}
+
+function RuleGroup({ title, hint, rows, values }: { title: string; hint?: string; rows: RuleRow[]; /** amounts: in a column at the right */ values?: boolean }) {
+  if (!rows.length) return null;
+  return (
+    <div>
+      <h4 title={hint} className="mb-1 text-[12px]/[16px] text-muted-foreground">
+        {title}
+      </h4>
+      <ul className="flex flex-col gap-1">
+        {rows.map((r, i) => {
+          const who = r.all ? [r.all] : r.agents;
+          const Mark = r.all ? Users : Bot;
+          return (
+            <li key={i} className="flex items-start gap-3">
+              {who.length > 0 && (
+                <ul className={cn('flex min-w-0 flex-col gap-1', values ? 'flex-1' : 'w-[38%] shrink-0')}>
+                  {who.map((name) => (
+                    <li key={name} title={name} className="flex items-center gap-2">
+                      <Mark aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{name}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <ul className={cn('flex min-w-0 flex-col gap-1', !(values && who.length) && 'flex-1', values && who.length > 0 && 'max-w-[62%] text-right tabular-nums')}>
+                {r.items.map((x) => (
+                  <li key={x.text} title={x.full} className={cn(who.length > 0 && 'truncate')}>
+                    {x.text}
+                  </li>
+                ))}
+              </ul>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 

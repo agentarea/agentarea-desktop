@@ -37,7 +37,7 @@ export function forget(key: string) {
   useDecisions.setState(rest, true);
 }
 
-export const SAID: Record<Decision, string> = { allow: 'Allowed', allow_session: 'Allowed', deny: 'Denied' };
+export const SAID: Record<Decision, string> = { allow: 'Allowed', allow_session: 'Allowed', allow_thread: 'Allowed in this thread', deny: 'Denied' };
 /** For a row that shows no more than this. */
 export const sentLabel = (s: Sent) => (s.state === 'done' ? SAID[s.decision] : { sending: 'Sending…', slow: 'Still sending…', failed: 'Couldn’t send', unknown: 'No answer yet' }[s.state]);
 export const onItsWay = (s: Sent | undefined) => s?.state === 'sending' || s?.state === 'slow';

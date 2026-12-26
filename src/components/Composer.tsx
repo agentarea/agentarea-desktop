@@ -35,7 +35,9 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useAppStore, type MemberKind, sendNow } from '@/store';
 import { agentLabel, CloudMark, RUNNER_LABEL } from '@/assets/icons';
+import { LimitChoice } from './LimitChoice';
 import { RunnerLimits } from './RunnerLimits';
+import { useWorkspaceOf } from '@/lib/cost';
 import { basename } from './format';
 import { useKept } from '@/lib/kept';
 import { useHeld } from '@/lib/lastKnown';
@@ -165,6 +167,9 @@ export function Composer({ session, autoFocus, beside: inInbox, start }: { sessi
   const send = useAppStore((s) => s.send);
   const stop = useAppStore((s) => s.stop);
   const [draft, setDraft] = useKept(`reply:${session.id}`, '');
+  const of = useWorkspaceOf(session.id);
+  /** The next message starts a cloud task. */
+  const fresh = session.runner === 'cloud' && !session.resumeId && !running;
   // A local turn can be interrupted; a cloud one is managed in AgentArea.
   const canStop = running && session.runner !== 'cloud' && !draft.trim();
   const pasteImages = usePasteImages(session);
@@ -207,7 +212,8 @@ export function Composer({ session, autoFocus, beside: inInbox, start }: { sessi
           <div className="flex items-center gap-0.5 pt-1">
             {session.runner === 'cloud' ? <AgentToolsChip session={session} beside={beside} /> : <AddMenu session={session} />}
             {start ? start.agent : <ThreadAgent session={session} />}
-            {start?.access === 'ask' ? session.runner !== 'cloud' && <AsksFirst codex={session.runner === 'codex'} /> : <AccessChip session={session} />}
+            {start?.access === 'ask' ? session.runner !== 'cloud' && <AsksFirst /> : <AccessChip session={session} />}
+            {fresh && <LimitChoice of={of} agentId={session.agent?.id ?? null} />}
             <div className="flex-1" />
             {start?.hint && <span id="start-hint" className="min-w-0 truncate px-1 text-caption text-muted-foreground" title={start.hint}>{start.hint}</span>}
             {canStop ? (
@@ -404,10 +410,10 @@ const ACCESS: Record<Access, { label: string; icon: typeof Hand; about: string }
 };
 
 /** Fixed to asking, for threads about other people's text: a label, nothing to choose. */
-function AsksFirst({ codex }: { codex: boolean }) {
+function AsksFirst() {
   return (
     <span
-      title={`Asks before it changes anything${codex ? '; may run simple read-only commands without asking' : ' or runs a command'}`}
+      title="Asks before it changes anything; may run simple read-only commands without asking"
       className="flex shrink-0 items-center gap-1.5 px-1.5 text-caption text-muted-foreground"
     >
       <Hand className="size-3.5 shrink-0" /> Asks first
@@ -453,7 +459,7 @@ export function AccessChip({ session }: { session: Session }) {
               <DropdownMenuRadioItem key={a} value={a}>
                 <div className="min-w-0">
                   <div>{ACCESS[a].label}</div>
-                  <div className="text-meta font-normal text-muted-foreground">{a === 'ask' && session.runner === 'codex' ? 'Asks before file edits and commands, except maybe simple read-only ones like ls' : ACCESS[a].about}</div>
+                  <div className="text-meta font-normal text-muted-foreground">{a === 'ask' && (session.runner === 'codex' || session.outside) ? 'Asks before file edits and commands, except maybe simple read-only ones like ls' : ACCESS[a].about}</div>
                 </div>
               </DropdownMenuRadioItem>
             ))}

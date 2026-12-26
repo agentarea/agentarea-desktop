@@ -90,7 +90,7 @@ const Tag = ({ children }: { children: ReactNode }) => (
 /** The mark of an event, with the site a feed item is from when it is known. */
 export function EventMark({ event: e, card, className }: { event: Placed; card?: EventCard; className?: string }) {
   const site = useEventStream((s) => (e.sourceId ? s.sites[e.sourceId] : undefined));
-  return <SourceMark type={e.sourceType} site={site ?? card?.site} alert={e.kind.startsWith('alert.') || card?.kind === 'alert'} className={className} />;
+  return <SourceMark type={e.sourceType} site={site ?? e.host ?? card?.site} alert={e.kind.startsWith('alert.') || card?.kind === 'alert'} className={className} />;
 }
 
 type DetailProps = { id: string; stream: (e: Placed) => string; onClose: () => void; notice?: ReactNode; /** the command under it */ children?: ReactNode };
@@ -227,7 +227,7 @@ function Detail({ id, stream, onClose, notice, children }: DetailProps) {
             <details className="text-compact">
               <summary className="w-fit cursor-pointer text-caption text-muted-foreground hover:text-foreground">Details</summary>
               <div className="mt-3 space-y-3">
-                <Facts facts={[{ label: 'Kind', value: kindName(event) }, { label: 'Received', value: fullTime(event.at) }, ...card.details]} />
+                <Facts facts={[{ label: 'Kind', value: kindName(event, stream(event) === 'Stream' ? null : stream(event), card) }, { label: 'Received', value: fullTime(event.at) }, ...card.details]} />
                 <details onToggle={(e) => setRaw(e.currentTarget.open)}>
                   <summary className="w-fit cursor-pointer text-caption text-muted-foreground hover:text-foreground">Raw event</summary>
                   {raw && (

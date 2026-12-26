@@ -143,12 +143,11 @@ pub fn readable(cwd: &Path, data: &[String]) -> Vec<PathBuf> {
 /// Added to Claude's `--settings`.
 pub fn claude(settings: &mut Value, readable: &[PathBuf]) {
     settings["permissions"]["blockReadsOutsideWorkingDirectories"] = json!(true);
-    if !settings["permissions"]["ask"].is_array() {
-        settings["permissions"]["ask"] = json!([]);
-    }
-    if let Some(ask) = settings["permissions"]["ask"].as_array_mut() {
-        ask.push(json!("Bash(dangerouslyDisableSandbox:true)"));
-    }
+    // No rule for commands and edits, in Ask either: the folder's settings aren't
+    // read here, so what goes unasked is only what Claude's mode lets through (in
+    // Ask, commands it knows to only read, in the folder). A rule would also hold
+    // on after "Allow in this thread".
+    settings["permissions"]["ask"] = json!(["mcp__agentarea_secrets", "Bash(dangerouslyDisableSandbox:true)"]);
     settings["sandbox"]["filesystem"] = json!({ "allowRead": readable });
 }
 

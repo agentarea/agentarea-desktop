@@ -11,6 +11,7 @@ import { apiRequest, listAgentTasks, listTaskEvents, openQuestion, type Question
 import type { Lost, Message } from '../data';
 import { Declined, declined, whyNotSent } from './notSent';
 import { hideSecrets } from './redact';
+import { limitPolicy } from './spendLimit';
 
 type Out = Omit<Message, 'id'>;
 
@@ -53,6 +54,8 @@ interface Turn {
   prompt: string;
   /** goes with a new task, to find it by when the answer is lost */
   ref: string;
+  /** what a new task may cost at most, when that is less than the policy says */
+  limit?: number | null;
   /** the question the user saw and answers; null: none was on screen */
   answers: string | null;
   /** whether the account it began with is still the one in use */
@@ -195,6 +198,7 @@ async function turn(args: Turn, sent: { taken: boolean; starts: boolean; left: b
       description: args.prompt,
       // Beside `interaction` the agent would be told it.
       parameters: { task_type: 'chat', interaction: { channel: 'desktop', ref: args.ref } },
+      ...(args.limit && { task_policy: limitPolicy(args.limit) }),
     }),
   }, sent);
   if (!res.ok) throw await declined('create task', res);
@@ -369,7 +373,7 @@ function outOf(type: string, d: any, sawText: boolean): Out[] {
     case 'error':
       return [{ role: 'error', text: String(d.blocked_reason ?? d.error ?? 'Task failed') }];
     case 'task.awaiting_continuation':
-      return [{ role: 'note', text: 'Stopped at its limit. Raise it in AgentArea to go on.' }];
+      return [{ role: 'note', text: d.failure_reason === 'budget_exceeded' ? 'Stopped at its spending limit.' : 'Stopped at its limit. Raise it in AgentArea to go on.' }];
     case 'task.cancelled':
       return [{ role: 'error', text: 'Task cancelled' }];
     default:
@@ -404,6 +408,7 @@ export function historyMessages(events: any[]): Out[] {
       const said = d.result ?? (failed ? hideSecrets(typeof d.error === 'string' ? d.error : JSON.stringify(d.error ?? '')).text : '');
       call.result = typeof said === 'string' ? said : JSON.stringify(said);
       call.failed = failed;
+      if (d.cost_unknown) call.unpriced = true;
       if (d.server_name || d.server_instance_id)
         call.server = { ...(d.server_instance_id && { id: String(d.server_instance_id) }), ...(d.server_name && { name: String(d.server_name) }) };
       continue;
@@ -442,8 +447,8 @@ export function caughtUp(messages: Message[], log: Out[], newId: () => string): 
     }
     const x = out[i];
     // The server has it after all.
-    const full = { ...x, unsent: undefined, eventId: m.eventId ?? x.eventId, callId: x.callId ?? m.callId, result: (x.result === '""' ? undefined : x.result) ?? m.result, failed: x.failed ?? m.failed, server: x.server ?? m.server, request: x.request ?? m.request, requestId: x.requestId ?? m.requestId };
-    if (x.unsent || full.eventId !== x.eventId || full.callId !== x.callId || full.result !== x.result || full.failed !== x.failed || full.server !== x.server || full.request !== x.request || full.requestId !== x.requestId) {
+    const full = { ...x, unsent: undefined, eventId: m.eventId ?? x.eventId, callId: x.callId ?? m.callId, result: (x.result === '""' ? undefined : x.result) ?? m.result, failed: x.failed ?? m.failed, server: x.server ?? m.server, request: x.request ?? m.request, requestId: x.requestId ?? m.requestId, ...((x.unpriced || m.unpriced) && { unpriced: true }) };
+    if (x.unsent || full.eventId !== x.eventId || full.callId !== x.callId || full.result !== x.result || full.failed !== x.failed || full.server !== x.server || full.request !== x.request || full.requestId !== x.requestId || full.unpriced !== x.unpriced) {
       out[i] = full;
       changed = true;
     }

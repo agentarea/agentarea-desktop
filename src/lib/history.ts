@@ -20,8 +20,8 @@ import { usePlugins } from './plugins';
 import { scrollBack, scrollsNow, type Scrolls } from './scrollMemory';
 
 /** 'plugin-page' / 'app-page': one app full-width (a plugin's page, an MCP app); not kept for the next launch. */
-export type ViewMode = 'threads' | 'inbox' | 'events' | 'workspace-events' | 'files' | 'catalog' | 'secrets' | 'plugin-page' | 'app-page';
-const KEPT_VIEWS: readonly ViewMode[] = ['threads', 'inbox', 'events', 'workspace-events', 'files', 'catalog', 'secrets'];
+export type ViewMode = 'threads' | 'inbox' | 'events' | 'workspace-events' | 'files' | 'tasks' | 'catalog' | 'secrets' | 'plugin-page' | 'app-page';
+const KEPT_VIEWS: readonly ViewMode[] = ['threads', 'inbox', 'events', 'workspace-events', 'files', 'tasks', 'catalog', 'secrets'];
 /** 'events' is of all workspaces, 'workspace-events' of the open one. */
 export const isEvents = (v: ViewMode): v is 'events' | 'workspace-events' => v === 'events' || v === 'workspace-events';
 export const eventsView = (scope: string) => (scope ? 'workspace-events' : 'events');
@@ -190,13 +190,13 @@ export function stayAt(view: ViewMode, inside: unknown = null): void {
 /** The user opens a view, or something inside it. `inside` is plain JSON; null is the view's start. */
 export const goTo = (view: ViewMode, inside: unknown = null): void => navigate(() => stayAt(view, inside));
 
-/** The user closes what is open inside a view. Right after opening it from the start, that is Back. */
-export function goUp(view: ViewMode): void {
+/** The user closes what is open inside a view, up to `to`, its start. Right after opening it from there, that is Back. */
+export function goUp(view: ViewMode, to: unknown = null): void {
   const { stack } = useHistory.getState();
   const last = stack.past[stack.past.length - 1];
-  const start = { ...placeNow(), view, inside: null, detail: null };
+  const start = { ...placeNow(), view, inside: to, detail: null };
   if (!way && last && same(last, start)) return travel('back');
-  goTo(view);
+  goTo(view, to);
 }
 
 /** What is open inside the view: set it with `goTo` (the user's click) or `stayAt`. */

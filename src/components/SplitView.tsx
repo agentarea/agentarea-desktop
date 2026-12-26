@@ -25,6 +25,8 @@ import { useLocalMcp } from '@/lib/localMcp';
 import { usePlugins } from '@/lib/plugins';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { AppView } from './AppView';
+import { BudgetStop, isBudgetStop } from './BudgetStop';
+import { CostChip } from './CostChip';
 import { EntityIcon } from './EntityIcon';
 import { PluginIcon } from './PluginIcon';
 import { PluginFrame } from './PluginFrame';
@@ -36,6 +38,7 @@ import { AccessChip, AttachmentChips, Composer, QueuedMessages, usePasteImages }
 import { navigate } from '@/lib/history';
 import { SPLIT } from '@/lib/sidePanel';
 import { useKept } from '@/lib/kept';
+import { SaveTaskButton } from '@/components/SaveTask';
 import { ShareButton } from './ShareDialog';
 import { PanelHolder } from './panelHolder';
 import { PanelToggle, SidePanelDock } from './SidePanel';
@@ -534,6 +537,7 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
           <span className="hidden min-w-0 shrink-[2] truncate text-meta text-muted-foreground-subtle @md:inline">{folderLabel}</span>
         )}
         <span className="flex-1" />
+        <CostChip session={session} />
         {approvals?.length ? (
           <StatusIndicator kind="attention">Needs action</StatusIndicator>
         ) : running ? (
@@ -541,6 +545,7 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
         ) : needsReply ? (
           <StatusIndicator kind="done">Replied</StatusIndicator>
         ) : null}
+        <SaveTaskButton session={session} />
         <ShareButton session={session} iconOnly className="h-6 px-1.5" />
         <PanelToggle session={session} small />
       </PaneHeader>
@@ -684,6 +689,8 @@ export function Conversation({ session, busy, apart, children }: { session: Sess
 
 function SessionBody({ session, overId }: { session: Session; overId: string | null }) {
   const fresh = session.messages.length === 0;
+  const stopped = useAppStore((s) => (session.runner === 'cloud' && session.resumeId ? s.cloudInbox.find((i) => i.taskId === session.resumeId && isBudgetStop(i)) : undefined));
+  const followTask = useAppStore((s) => s.followTask);
 
   if (fresh)
     return (
@@ -705,6 +712,7 @@ function SessionBody({ session, overId }: { session: Session; overId: string | n
         <Conversation session={session} />
         <div className="mx-auto w-full max-w-[720px] px-6 pb-5">
           <BrowserOffer session={session} />
+          {stopped && <BudgetStop key={stopped.taskId} item={stopped} onDone={() => void followTask(session.id)} />}
           <Composer session={session} />
         </div>
       </BrowserLinks>
@@ -723,6 +731,7 @@ function WithPanel({ session, children }: { session: Session; children: React.Re
       <div className="@container pointer-events-none absolute inset-x-0 -top-10 z-10 flex justify-end pr-3">
         {/* Its ground keeps a long title from showing through. */}
         <div className="pointer-events-auto flex items-center gap-1 bg-background pl-2 @max-[44rem]:[&>button>span]:hidden">
+          <SaveTaskButton session={session} />
           <ShareButton session={session} />
           <PanelToggle session={session} />
         </div>

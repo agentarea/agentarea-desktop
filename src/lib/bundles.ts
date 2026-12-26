@@ -4,6 +4,7 @@
  * bundle is installed by the platform from its spec.
  */
 import { apiRequest, connectorSignedIn, inWorkspace } from './api';
+import { bundleRules, type BundleRules } from './bundleRules';
 import { POPULAR } from './publicCatalog';
 
 export interface SetupField {
@@ -26,8 +27,7 @@ export interface Bundle {
   apps: { name: string; icons: string[] }[];
   schedules: string[];
   channels: string[];
-  /** what its agents may not do, or only with approval */
-  limits: string[];
+  rules: BundleRules;
   /** asked from the user; the model is chosen for them */
   setup: SetupField[];
   /** as published: what the platform is sent */
@@ -80,7 +80,7 @@ function toBundle(b: any): Bundle {
       const type = String(c.type ?? '');
       return `${c.name ?? c.key}${type ? `, ${type[0].toUpperCase()}${type.slice(1)}` : ''}`;
     }),
-    limits: listOf(b.policies).flatMap((p) => (p.message ? [String(p.message)] : [])),
+    rules: bundleRules(listOf(b.policies), listOf(b.agents).map((a) => ({ key: String(a.key ?? a.name), name: String(a.name ?? a.key) }))),
     setup: listOf(b.setup)
       .filter((f) => f.key !== 'model')
       .map((f) => ({

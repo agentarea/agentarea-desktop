@@ -12,7 +12,7 @@ import { clean } from './clean';
 import { inTime } from './inTime';
 import { onAccountChange, sameAccount } from './account';
 import { lastKnown, remember } from './lastKnown';
-import { getEventBody, listStreamEvents, listStreams, workspacePath, type StreamEvent, type StreamInfo } from './api';
+import { getEventBody, listMyAlerts, listStreamEvents, listStreams, MOST_WATCHED, workspacePath, type StreamEvent, type StreamInfo } from './api';
 
 /** The user waits for this one. */
 export const BODY_PATIENCE = 20_000;
@@ -56,6 +56,8 @@ const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : nul
 
 /** Title and one line for an event: Alertmanager's own fields, else what the platform or the sender says. */
 export function describe(event: StreamEvent, body: unknown): { title: string; detail: string | null; severity: string | null } {
+  // The server has read it already.
+  if ((body === undefined || body === null) && event.title !== undefined) return { title: event.title ?? event.summary ?? event.kind, detail: event.text ?? null, severity: null };
   const obj = (v: unknown) => (v && typeof v === 'object' ? v : {}) as Record<string, any>;
   const b = obj(body);
   const labels = obj(b.commonLabels);
@@ -136,7 +138,7 @@ export interface Feed extends Saved {
   incidents: Incident[];
   /** newest sequence of the last load: what comes after it is news (lib/notify.ts) */
   newest: number;
-  /** what the sender sent, by event id */
+  /** what the sender sent, by event id; empty where the server says what a row needs */
   bodies: Record<string, unknown>;
   /** there were more events than are read: something older may be missing */
   truncated: boolean;
@@ -146,9 +148,12 @@ export interface Feed extends Saved {
 interface Events {
   /** by workspace id */
   feeds: Record<string, Feed>;
-  refresh: (workspace: string) => Promise<void>;
+  /** what is open in these: one request, or some for each on a server without /v1/me/alerts */
+  refresh: (workspaces: string | string[]) => Promise<void>;
   /** streams to pick from; asked for when the picker opens */
   loadStreams: (workspace: string) => Promise<void>;
+  /** streams heard of with their events, by workspace: their names are known without asking */
+  heardOf: (streams: { of: string; stream: StreamInfo }[]) => void;
   setFollow: (workspace: string, streamId: string, on: boolean) => void;
   setFolder: (workspace: string, streamId: string, path: string) => void;
   hide: (workspace: string, incidents: Incident[]) => void;
@@ -192,6 +197,9 @@ export const useEvents = create<Events>((set, get) => {
   const save = (workspace: string, part: Partial<Saved>) => {
     const { follow, folders, hidden, threads } = { ...feed(workspace), ...part };
     change(workspace, part);
+    store(workspace, { follow, folders, hidden, threads });
+  };
+  const store = (workspace: string, { follow, folders, hidden, threads }: Saved) => {
     try {
       localStorage.setItem(storageKey(workspace), JSON.stringify({ follow, folders, hidden, threads }));
     } catch {
@@ -204,66 +212,138 @@ export const useEvents = create<Events>((set, get) => {
   };
   /** the load under way, by workspace */
   const loading = new Map<string, { what: string }>();
+  const whatOf = (workspace: string) => JSON.stringify(feed(workspace).follow);
+  const sinceNow = () => new Date(Date.now() - DAYS * 86_400_000).toISOString();
   // What is still on its way finds itself forgotten.
   onAccountChange(() => {
     loading.clear();
     set({ feeds: {} });
   });
 
+  /** One workspace's, on a server that is asked for each: its events, then what each of those shown says. */
+  const refreshOne = async (workspace: string) => {
+    const { follow } = feed(workspace);
+    const mine = { what: whatOf(workspace) };
+    if (loading.get(workspace)?.what === mine.what) return;
+    loading.set(workspace, mine);
+    const place = workspacePath(workspace);
+    const since = sinceNow();
+    try {
+      const lists = follow
+        ? await inTime(Promise.all(follow.map((stream) => listStreamEvents(place, { stream, since }))))
+        : [await inTime(listStreamEvents(place, { kind: 'alert.*', since }))];
+      const events = lists.flatMap((l) => l.events).sort((a, b) => b.sequence - a.sequence);
+      // The feeds are another account's by now.
+      if (loading.get(workspace) !== mine) return;
+      const { incidents, resolved } = openIncidents(events);
+      const named = new Set(feed(workspace).streams.map((s) => s.id));
+      if (incidents.some((i) => !named.has(i.event.streamId))) {
+        const streams = await inTime(listStreams(place));
+        if (loading.get(workspace) !== mine) return;
+        haveStreams(workspace, streams);
+      }
+      // Only what is on screen: a busy stream can have hundreds.
+      const count: Record<string, number> = {};
+      const known = feed(workspace).bodies;
+      const bodies: Record<string, unknown> = {};
+      await Promise.all(
+        incidents.map(async ({ event }) => {
+          count[event.streamId] = (count[event.streamId] ?? 0) + 1;
+          if (event.id in known) bodies[event.id] = known[event.id];
+          else if (count[event.streamId] <= SHOWN)
+            // Without it the row shows less, and the next load asks again.
+            await inTime(getEventBody(place, event.id)).then((b) => (bodies[event.id] = clean(b)), () => {});
+        }),
+      );
+      if (loading.get(workspace) !== mine) return;
+      // What was hidden or looked into is over once resolved: forget it, as the
+      // resolution itself will age out of what is read.
+      const { hidden, threads } = feed(workspace);
+      const over = (key: string, at: number) => at < (resolved.get(key) ?? 0);
+      const keep = {
+        hidden: Object.fromEntries(Object.entries(hidden).filter(([k, at]) => !over(k, at))),
+        threads: Object.fromEntries(Object.entries(threads).filter(([k, t]) => !over(k, t.at))),
+      };
+      change(workspace, { loaded: true, incidents, newest: events[0]?.sequence ?? 0, bodies, truncated: lists.some((l) => l.more), error: null });
+      if (Object.keys(keep.hidden).length < Object.keys(hidden).length || Object.keys(keep.threads).length < Object.keys(threads).length) save(workspace, keep);
+    } catch (e) {
+      if (loading.get(workspace) === mine) change(workspace, { error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (loading.get(workspace) === mine) loading.delete(workspace);
+    }
+  };
+
+  /** All of them in one request, shown at once; false where the server doesn't have it. */
+  const refreshTogether = async (workspaces: string[]): Promise<boolean> => {
+    const watched = workspaces.flatMap((w) => feed(w).follow ?? []);
+    if (watched.length > MOST_WATCHED) return false;
+    const mine = new Map(workspaces.map((w) => [w, { what: whatOf(w) }]));
+    mine.forEach((m, w) => loading.set(w, m));
+    // The feeds may be another account's by the time it answers, or their streams chosen anew.
+    const still = () => workspaces.filter((w) => loading.get(w) === mine.get(w));
+    try {
+      const got = await listMyAlerts({ since: sinceNow(), watched, ...(workspaces.length === 1 && { workspace: workspaces[0] }) });
+      if (!got) return false;
+      const own = new Set(still());
+      get().heardOf(got.alerts.filter((a) => own.has(a.of)));
+      // One count for all of them: it only grows.
+      const top = Math.max(0, ...got.alerts.map((a) => a.event.sequence));
+      const next: Record<string, Feed> = {};
+      for (const w of own) {
+        const was = feed(w);
+        const error = got.missing.get(w) ?? null;
+        if (error) {
+          next[w] = { ...was, error };
+          continue;
+        }
+        const { follow } = was;
+        const incidents = got.alerts
+          .filter((a) => a.of === w && (!follow || follow.includes(a.event.streamId)))
+          .map(({ event, times, first, since }): Incident => ({ key: event.sessionKey ? `${event.streamId}:${event.sessionKey}` : event.id, event, times, first, since }));
+        // What is no longer listed was resolved, or is too old to be: it is new when it comes back.
+        const listed = new Set(incidents.map((i) => i.key));
+        const over = (key: string) => {
+          const stream = key.split(':', 1)[0];
+          return !got.truncated && !listed.has(key) && stream !== key && (!follow || follow.includes(stream));
+        };
+        const kept = <T,>(all: Record<string, T>) => (Object.keys(all).some(over) ? Object.fromEntries(Object.entries(all).filter(([k]) => !over(k))) : all);
+        const hidden = kept(was.hidden);
+        const threads = kept(was.threads);
+        next[w] = { ...was, hidden, threads, loaded: true, incidents, newest: Math.max(top, Number.isFinite(was.newest) ? was.newest : 0), bodies: {}, truncated: got.truncated, error: null };
+        if (hidden !== was.hidden || threads !== was.threads) store(w, next[w]);
+      }
+      set((s) => ({ feeds: { ...s.feeds, ...next } }));
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      const failed = Object.fromEntries(still().map((w) => [w, { ...feed(w), error }]));
+      set((s) => ({ feeds: { ...s.feeds, ...failed } }));
+    } finally {
+      for (const w of still()) loading.delete(w);
+    }
+    return true;
+  };
+
   return {
     feeds: {},
-    refresh: async (workspace) => {
-      const { follow } = feed(workspace);
+    refresh: async (workspaces) => {
       // A slow load is waited for, not started over by the next poll.
-      const what = JSON.stringify(follow);
-      if (loading.get(workspace)?.what === what) return;
-      const mine = { what };
-      loading.set(workspace, mine);
-      const place = workspacePath(workspace);
-      const since = new Date(Date.now() - DAYS * 86_400_000).toISOString();
-      try {
-        const lists = follow
-          ? await inTime(Promise.all(follow.map((stream) => listStreamEvents(place, { stream, since }))))
-          : [await inTime(listStreamEvents(place, { kind: 'alert.*', since }))];
-        const events = lists.flatMap((l) => l.events).sort((a, b) => b.sequence - a.sequence);
-        // The feeds are another account's by now.
-        if (loading.get(workspace) !== mine) return;
-        const { incidents, resolved } = openIncidents(events);
-        const named = new Set(feed(workspace).streams.map((s) => s.id));
-        if (incidents.some((i) => !named.has(i.event.streamId))) {
-          const streams = await inTime(listStreams(place));
-          if (loading.get(workspace) !== mine) return;
-          haveStreams(workspace, streams);
-        }
-        // Only what is on screen: a busy stream can have hundreds.
-        const count: Record<string, number> = {};
-        const known = feed(workspace).bodies;
-        const bodies: Record<string, unknown> = {};
-        await Promise.all(
-          incidents.map(async ({ event }) => {
-            count[event.streamId] = (count[event.streamId] ?? 0) + 1;
-            if (event.id in known) bodies[event.id] = known[event.id];
-            else if (count[event.streamId] <= SHOWN)
-              // Without it the row shows less, and the next load asks again.
-              await inTime(getEventBody(place, event.id)).then((b) => (bodies[event.id] = clean(b)), () => {});
-          }),
-        );
-        if (loading.get(workspace) !== mine) return;
-        // What was hidden or looked into is over once resolved: forget it, as the
-        // resolution itself will age out of what is read.
-        const { hidden, threads } = feed(workspace);
-        const over = (key: string, at: number) => at < (resolved.get(key) ?? 0);
-        const keep = {
-          hidden: Object.fromEntries(Object.entries(hidden).filter(([k, at]) => !over(k, at))),
-          threads: Object.fromEntries(Object.entries(threads).filter(([k, t]) => !over(k, t.at))),
-        };
-        change(workspace, { loaded: true, incidents, newest: events[0]?.sequence ?? 0, bodies, truncated: lists.some((l) => l.more), error: null });
-        if (Object.keys(keep.hidden).length < Object.keys(hidden).length || Object.keys(keep.threads).length < Object.keys(threads).length) save(workspace, keep);
-      } catch (e) {
-        if (loading.get(workspace) === mine) change(workspace, { error: e instanceof Error ? e.message : String(e) });
-      } finally {
-        if (loading.get(workspace) === mine) loading.delete(workspace);
+      const due = [workspaces].flat().filter((w) => loading.get(w)?.what !== whatOf(w));
+      const same = sameAccount();
+      if (!due.length || (await refreshTogether(due)) || !same()) return;
+      await Promise.all(due.map(refreshOne));
+    },
+    heardOf: (heard) => {
+      const next: Record<string, StreamInfo[]> = {};
+      for (const { of, stream } of heard) {
+        const all = next[of] ?? feed(of).streams;
+        const was = all.find((s) => s.id === stream.id);
+        if (!was) next[of] = [...all, stream];
+        else if (was.name !== stream.name) next[of] = all.map((s) => (s === was ? stream : s));
       }
+      const changed = Object.entries(next);
+      if (!changed.length) return;
+      set((s) => ({ feeds: { ...s.feeds, ...Object.fromEntries(changed.map(([of, streams]) => [of, { ...s.feeds[of], streams }])) } }));
+      for (const [of, streams] of changed) remember(STREAMS, of, streams);
     },
     loadStreams: async (workspace) => {
       feed(workspace);

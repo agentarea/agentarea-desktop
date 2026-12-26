@@ -16,7 +16,7 @@ import { StatusIndicator } from '@/components/ui/status-indicator';
 import { onAccountChange, sameAccount } from '@/lib/account';
 import { useKnownWorkspaces } from '@/lib/allAgents';
 import { webAppUrl } from '@/lib/config';
-import { alertState, fullTime, isSent, kindName, moreText, nameOf, readCard, shortName } from '@/lib/eventCard';
+import { alertState, fullTime, isSent, kindName, kindOption, moreText, nameOf, readCard, shortName } from '@/lib/eventCard';
 import { followed, knownStreams, useEvents } from '@/lib/events';
 import {
   bursts, commandText, forText, GONE, isDenied, keepEvent, knownEvent, lineOf, listed, loadBodies, loadSites, pack, pageOf, readForText, senderName, TICK, useEventStream, type Placed,
@@ -189,9 +189,9 @@ function useColumns(width: number, many: boolean) {
 }
 type Columns = ReturnType<typeof useColumns>;
 
-const unclear = (e: { sourceType: string | null; kind: string; sender: string | null; summary: string | null }) =>
+const unclear = (e: Placed) =>
   // The feed's own line doesn't say it: who a chat's number is, or what the event is at all.
-  !e.summary || e.sourceType === 'mcp_tool' || (!!e.sender && !senderName(e.sender));
+  e.title === undefined && (!e.summary || e.sourceType === 'mcp_tool' || (!!e.sender && !senderName(e.sender)));
 
 /** Every event of every stream the page is of, live, with a way to choose some for an agent. `alerts`: open ones of the streams that notify. */
 export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { selected: InboxSelection | null; /** something open lies over it */ covered: boolean; narrow: boolean; alerts: OpenAlert[] }) {
@@ -242,9 +242,11 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
       document.removeEventListener('visibilitychange', seen);
     };
   }, [connected, ids, what, tick]);
+  // Names come with the events. Without any: is there a stream at all?
+  const bare = !!scope && !!parts[scope]?.loaded && !parts[scope].events.length;
   useEffect(() => {
-    if (connected && ids) for (const id of ids.split(' ')) if (!useEvents.getState().feeds[id]?.listed) void useEvents.getState().loadStreams(id);
-  }, [connected, ids]);
+    if (connected && bare && !useEvents.getState().feeds[scope]?.listed) void useEvents.getState().loadStreams(scope);
+  }, [connected, bare, scope]);
 
   // Searched by whose they are too, as far as it is read.
   const read = filter.text.trim() ? bodies : null;
@@ -259,7 +261,7 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
         (!filter.of || of === filter.of) &&
         (!filter.stream || e.streamId === filter.stream) &&
         (!kind || (kind.endsWith('.*') ? e.kind.startsWith(kind.slice(0, -1)) : e.kind === kind)) &&
-        (!q || [e.summary, e.sender, e.kind, names.stream(e), feeds[of]?.bodies[e.id] ? lineOf(e, feeds[of].bodies) : null].some((x) => x?.toLowerCase().includes(q))),
+        (!q || [e.summary, e.sender, e.kind, e.title, e.text, names.stream(e), feeds[of]?.bodies[e.id] ? lineOf(e, feeds[of].bodies) : null].some((x) => x?.toLowerCase().includes(q))),
     );
   }, [allAlerts, filter, names, feeds]);
   const alerts = useSteady(passing, passing.map((a) => `${a.key}@${a.event.id}`).join(' '), box);
@@ -848,7 +850,7 @@ const EventRow = memo(function EventRow({ line: l, top, body, has, stream, colum
       )}
       {c.kind && (
         <div role="cell" className="pointer-events-none relative min-w-0 truncate text-muted-foreground" title={e.kind}>
-          {kindName(e)}
+          {kindName(e, stream === NO_ACCESS_NAME ? null : stream, card)}
         </div>
       )}
       <div role="cell" className="pointer-events-none relative flex justify-end">
@@ -969,7 +971,7 @@ function KindFilter() {
   // `alert.*`, where there is more than one of them.
   const prefixes = [...new Set(kinds.filter((k) => k.includes('.')).map((k) => k.slice(0, k.indexOf('.'))))].filter((p) => kinds.filter((k) => k.startsWith(`${p}.`)).length > 1);
   const all = [...new Set([...prefixes.map((p) => `${p}.*`), ...kinds, ...(filter.kind ? [filter.kind] : [])])].sort();
-  const name = (k: string) => (k.endsWith('.*') ? `${kindName({ kind: k.slice(0, -2), sourceType: null })}: all` : kindName({ kind: k, sourceType: null }));
+  const name = kindOption;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
