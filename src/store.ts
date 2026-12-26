@@ -60,6 +60,7 @@ import {
   type LocalRunner,
 } from './lib/local';
 import type { NotSent } from './lib/notSent';
+import { ownLimit } from './lib/spendLimit';
 import { caughtUp, historyMessages, findLost, type Found, READY_FOR_NEXT, Refused, runCloud, Unanswered } from './lib/cloud';
 import { accountChanged, accountId, claim, claimedByOther, isMine, sameAccount, tokenSubject, unclaimed } from './lib/account';
 import { giveBack } from './lib/kept';
@@ -909,6 +910,7 @@ export const useAppStore = create<AppState>((set, get) => {
           taskId: session.resumeId,
           prompt,
           ref: mine,
+          limit: ownLimit(of, session.agent.id),
           answers: seen,
           still,
           onLeaving: (taskId) => {
@@ -1717,6 +1719,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const answer = approveLocal(sessionId, id, decision)
         .then(
           () => {
+            // For this thread only, and never more than Auto.
+            if (decision === 'allow_thread') patch(sessionId, (s) => (s.access === 'ask' ? { access: 'auto' as const } : {}));
             if (!isFor(key, at)) return false;
             note(key, at, 'done');
             dropApproval(sessionId, id);

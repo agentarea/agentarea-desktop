@@ -29,7 +29,9 @@ import { ago, exactTime, firstSentence } from '@/components/format';
 import { AgentLine, ThisMac, WorkspaceLine } from '@/components/AgentMark';
 import { InboxApp, PinnedEverywhere } from '@/components/InboxApps';
 import { EventsTable, OpenEvent, PanelHandle, panelWidth, TABLE_AND_PANEL, TickedEvents, useTableLook } from '@/components/EventsView';
+import { isBudgetStop, useStopCost } from '@/components/BudgetStop';
 import { InboxDetail } from '@/components/InboxDetail';
+import { price } from '@/lib/money';
 import { senderText, SharedIcon, SharedThread } from '@/components/SharedThread';
 import { focusNewTask, NewTask, type CommandContext } from '@/components/NewTask';
 import { ThreadsNotice } from '@/components/ThreadSearch';
@@ -895,7 +897,20 @@ function LocalRow({ item, of, onRemoved, ...pick }: { item: LocalInboxItem; of: 
 
 function CloudRow({ item, of, ...pick }: { item: CloudInboxItem; of: string } & Pick) {
   const row = useAgentRow({ of, runner: 'cloud', agentId: item.agentId, agent: item.kind === 'tool_call' && item.agentName ? visible(item.agentName) : item.agentName, title: taskTitle(item), full: item.description });
-  return <Row {...pick} {...row} status={NEEDS_YOU} waiting time={item.createdAt} />;
+  const stop = isBudgetStop(item) ? item : null;
+  const known = useStopCost(stop);
+  const cost = stop && known?.cost && known.cost.total > 0 ? known.cost : null;
+  return (
+    <Row
+      {...pick}
+      {...row}
+      full={cost && known?.limit ? `Stopped at its ${price(known.limit, cost.currency)} limit. ${item.description}` : row.full}
+      slot={cost && <span className="tabular-nums">{price(cost.total, cost.currency)}</span>}
+      status={NEEDS_YOU}
+      waiting
+      time={item.createdAt}
+    />
+  );
 }
 
 function WorkingRow({ item, ...pick }: { item: WorkingItem } & Pick) {

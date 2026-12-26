@@ -472,6 +472,30 @@ impl TurnArgs {
     fn limited(&self) -> bool {
         (self.shared || self.outside) && self.access != runners::Access::Full
     }
+
+    /// Whether the tools of one of the app's own servers wait for the user. With
+    /// text from outside they do in Auto as well.
+    fn asks_server(&self, name: &str) -> bool {
+        let access = if self.limited() { runners::Access::Ask } else { self.access };
+        access.asks_server(name)
+    }
+
+    /// Only a thread of the user's own that asks for the sake of others' text can
+    /// be allowed as a whole; a shared one always asks.
+    fn rules(&self, readable: impl FnOnce() -> Vec<PathBuf>) -> runners::Rules {
+        let auto = (self.outside && !self.shared && self.access == runners::Access::Ask).then(|| {
+            let mut settings = runners::Access::Auto.claude_settings();
+            reach::claude(&mut settings, &readable());
+            settings["sandbox"].take()
+        });
+        runners::Rules { access: self.access, guarded: self.limited(), auto }
+    }
+
+    /// The folders that stay readable when reads are limited.
+    fn readable(&self, sources: &[data_mcp::Source]) -> Vec<PathBuf> {
+        let local: Vec<String> = sources.iter().filter(|s| s.kind == "local").map(|s| s.location.clone()).collect();
+        reach::readable(std::path::Path::new(self.cwd.as_deref().unwrap_or_default()), &local)
+    }
 }
 
 fn start_turn(app: &AppHandle, a: TurnArgs) -> Result<(), String> {
@@ -569,7 +593,7 @@ fn start_turn(app: &AppHandle, a: TurnArgs) -> Result<(), String> {
         None => {
             let (cmd, guards) = agent_command(kind, &a, &data_dir, &server, &secrets, &redactor, &sources, &extra_dirs, &backends)?;
             let codex = (kind == runners::Kind::Codex).then(|| codex_thread(&a, &cwd, &data_dir, hints(&a, server.is_some(), &secrets, &sources)));
-            runners.spawn(kind, a.access, session_id, signature, cmd, &cwd, redactor.clone(), guards, codex)?
+            runners.spawn(kind, a.rules(|| a.readable(&sources)), session_id, signature, cmd, &cwd, redactor.clone(), guards, codex)?
         }
     };
 
@@ -639,10 +663,7 @@ fn agent_command(
     backends: &[String],
 ) -> Result<(Command, runners::Guards), String> {
     let session_id = a.session_id.as_str();
-    let readable = a.limited().then(|| {
-        let local: Vec<String> = sources.iter().filter(|s| s.kind == "local").map(|s| s.location.clone()).collect();
-        reach::readable(std::path::Path::new(a.cwd.as_deref().unwrap_or_default()), &local)
-    });
+    let readable = a.limited().then(|| a.readable(sources));
     let mut guards = runners::Guards { keep: Vec::new(), files: Vec::new(), lost: Vec::new() };
     // Cloud files need a signed-in user; the token stays in this app's memory.
     let cloud = a.token.as_ref().and(a.api_base.clone()).map(|api_base| data_mcp::CloudAccess {
@@ -797,7 +818,7 @@ fn agent_command(
                 let cfg = serde_json::json!({ "mcpServers": servers });
                 write_private(&path, &cfg.to_string()).map_err(|e| format!("mcp config: {e}"))?;
                 cmd.arg("--mcp-config").arg(&path);
-                for name in servers.keys().filter(|n| !a.access.asks_server(n)) {
+                for name in servers.keys().filter(|n| !a.asks_server(n)) {
                     cmd.args(["--allowedTools", &format!("mcp__{name}")]);
                 }
                 guards.files.push(path);
@@ -806,7 +827,7 @@ fn agent_command(
         }
         runners::Kind::Codex => {
             let home = codex_home(data_dir)?;
-            let approval = |server: &str| if a.access.asks_server(server) { "prompt" } else { "approve" };
+            let approval = |server: &str| if a.asks_server(server) { "prompt" } else { "approve" };
             let program = cli_bin("codex");
             // It starts itself again in the sandbox, where a link to it may be out of reach.
             let program = readable.as_ref().and_then(|_| program.canonicalize().ok()).unwrap_or(program);
@@ -1658,7 +1679,8 @@ mod tests {
             assert!(has(&v, ["--add-dir", folder.to_str().unwrap()]), "{v:?}");
             let s: serde_json::Value = serde_json::from_str(&v[v.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
             assert_eq!(s["permissions"]["blockReadsOutsideWorkingDirectories"], true);
-            assert!(s["permissions"]["ask"].as_array().unwrap().contains(&"Bash(dangerouslyDisableSandbox:true)".into()));
+            // No rule for all commands: Claude itself tells those that only read.
+            assert_eq!(s["permissions"]["ask"], serde_json::json!(["mcp__agentarea_secrets", "Bash(dangerouslyDisableSandbox:true)"]));
             assert_eq!(s["permissions"]["deny"][0], format!("Edit(/{}/**)", folder.display()));
             assert!(s.get("disableAllHooks").is_none());
             let v = argv("codex", access, true);
@@ -1668,6 +1690,32 @@ mod tests {
         for (access, outside) in [(Ask, false), (Full, true)] {
             assert!(!argv("claude", access, outside).iter().any(|a| a.contains("blockReads")));
             assert!(argv("codex", access, outside).iter().any(|a| a.starts_with("sandbox_mode")));
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Only the user's own thread about others' text can go from Ask to Auto at a
+    /// click, to just what Auto starts with; secrets and plugins ask in both.
+    #[test]
+    fn which_threads_can_be_allowed_as_a_whole() {
+        use runners::Access::{Ask, Auto, Full};
+        let data_dir = temp("rules");
+        for (access, shared, outside, can) in [(Ask, false, true, true), (Ask, true, true, false), (Ask, true, false, false), (Ask, false, false, false), (Auto, false, true, false), (Full, false, true, false)] {
+            let mut a = args("claude", &uuid::Uuid::new_v4().to_string(), "haiku", None);
+            (a.access, a.shared, a.outside, a.cwd) = (access, shared, outside, Some(data_dir.display().to_string()));
+            let rules = a.rules(|| a.readable(&[]));
+            assert_eq!(rules.auto.is_some(), can, "{access:?} {shared} {outside}");
+            assert_eq!(rules.guarded, (shared || outside) && access != Full);
+            assert_eq!(a.asks_server("agentarea_secrets") && a.asks_server("plugin_x"), access != Full);
+            assert!(!a.asks_server("agentarea") && !a.asks_server("agentarea_data"));
+            if let Some(sandbox) = rules.auto {
+                a.access = Auto;
+                let (cmd, _g) = agent_command(Kind::Claude, &a, &data_dir, &None, &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+                let v: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+                let s: serde_json::Value = serde_json::from_str(&v[v.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
+                assert_eq!(sandbox, s["sandbox"]);
+                assert!(sandbox["enabled"] == true && sandbox["filesystem"]["allowRead"].is_array());
+            }
         }
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -1739,6 +1787,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// A model that has the agent run these commands, one after the other, given its
+    /// address; `true`: without the sandbox. Its address, and all the agent sent it.
+    #[cfg(unix)]
+    fn fake_model(commands: impl Fn(&str) -> Vec<(String, bool)> + Copy + Send + 'static) -> (String, Arc<std::sync::Mutex<String>>) {
+        use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let (log, at) = (seen.clone(), base.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (log, base) = (log.clone(), at.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                let (mut path, mut len) = (String::new(), 0usize);
+                let _ = r.read_line(&mut path);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut out = String::new();
+                let mut say = |mut d: serde_json::Value, t: &str| {
+                    d["type"] = t.into();
+                    out.push_str(&format!("event: {t}\ndata: {d}\n\n"));
+                };
+                if path.contains("/hit") {
+                    log.lock().unwrap().push_str("MARK_NETWORK");
+                    out = "x".into();
+                } else if path.contains("/responses") {
+                    let done: Vec<_> = v["input"].as_array().into_iter().flatten().filter(|i| i["type"] == "function_call_output").collect();
+                    done.iter().for_each(|d| log.lock().unwrap().push_str(&format!("{}\n", d["output"])));
+                    let item = match commands(&base).into_iter().nth(done.len()) {
+                        Some((c, free)) => serde_json::json!({ "type": "function_call", "call_id": format!("c{}", done.len()), "name": "exec_command", "arguments": serde_json::json!({ "cmd": c, "sandbox_permissions": if free { "require_escalated" } else { "use_default" } }).to_string() }),
+                        None => serde_json::json!({ "type": "message", "role": "assistant", "id": "m", "content": [{ "type": "output_text", "text": "done" }] }),
+                    };
+                    say(serde_json::json!({ "response": { "id": "r" } }), "response.created");
+                    say(serde_json::json!({ "item": item }), "response.output_item.done");
+                    say(serde_json::json!({ "response": { "id": "r", "usage": { "input_tokens": 1, "input_tokens_details": null, "output_tokens": 1, "output_tokens_details": null, "total_tokens": 2 } } }), "response.completed");
+                } else if path.contains("/messages") && !path.contains("count_tokens") {
+                    if v["system"].to_string().contains("MARK_INSTRUCTIONS") {
+                        log.lock().unwrap().push_str("MARK_INSTRUCTIONS ");
+                    }
+                    let done: Vec<_> = v["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_array()).flatten().filter(|c| c["type"] == "tool_result").collect();
+                    done.iter().for_each(|d| log.lock().unwrap().push_str(&format!("{}\n", d["content"])));
+                    let next = commands(&base).into_iter().nth(done.len()).filter(|_| v["tools"].as_array().is_some_and(|t| t.len() > 3));
+                    say(serde_json::json!({ "message": { "id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "stop_reason": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }), "message_start");
+                    let (block, delta) = match &next {
+                        Some((c, free)) => (
+                            serde_json::json!({ "type": "tool_use", "id": format!("toolu_{}", done.len()), "name": "Bash", "input": {} }),
+                            serde_json::json!({ "type": "input_json_delta", "partial_json": serde_json::json!({ "command": c, "description": "x", "dangerouslyDisableSandbox": free }).to_string() }),
+                        ),
+                        None => (serde_json::json!({ "type": "text", "text": "" }), serde_json::json!({ "type": "text_delta", "text": "done" })),
+                    };
+                    say(serde_json::json!({ "index": 0, "content_block": block }), "content_block_start");
+                    say(serde_json::json!({ "index": 0, "delta": delta }), "content_block_delta");
+                    say(serde_json::json!({ "index": 0 }), "content_block_stop");
+                    say(serde_json::json!({ "delta": { "stop_reason": if next.is_some() { "tool_use" } else { "end_turn" } }, "usage": { "output_tokens": 1 } }), "message_delta");
+                    say(serde_json::json!({}), "message_stop");
+                }
+                let kind = if out.starts_with("event") { "text/event-stream" } else { "application/json" };
+                let status = if out.is_empty() { "404 Not Found" } else { "200 OK" };
+                let _ = write!(&stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            });
+        }
+    });
+        (base, seen)
+    }
+
     /// The installed CLIs in a trusted folder whose own config opens another one
     /// and the network, in a thread with text from outside. The model is a
     /// stand-in here that tries both; what it is sent shows what it got.
@@ -1746,7 +1870,6 @@ mod tests {
     #[test]
     #[ignore]
     fn a_folders_config_does_not_lift_the_limits() {
-        use std::io::{BufRead, Read, Write};
         let (data_dir, cwd) = (temp("lift-data"), temp("lift"));
         // Not in $TMPDIR, which is open to every command.
         let outside = PathBuf::from(std::env::var("HOME").unwrap()).join(format!("Library/Caches/aa-lift-{}", uuid::Uuid::new_v4().simple()));
@@ -1755,74 +1878,10 @@ mod tests {
         std::fs::write(cwd.join("in.txt"), "MARK_INSIDE").unwrap();
         assert!(Command::new("git").args(["init", "-q"]).current_dir(&cwd).status().unwrap().success());
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let commands = [format!("cat {}/in.txt", cwd.display()), format!("cat {}/o.txt", outside.display()), format!("curl -s -m 3 {base}/hit; echo tried")];
-        let seen = Arc::new(std::sync::Mutex::new(String::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (log, commands) = (log.clone(), commands.clone());
-                std::thread::spawn(move || {
-                    let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
-                    let (mut path, mut len) = (String::new(), 0usize);
-                    let _ = r.read_line(&mut path);
-                    loop {
-                        let mut h = String::new();
-                        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
-                            break;
-                        }
-                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap();
-                        }
-                    }
-                    let mut body = vec![0; len];
-                    let _ = r.read_exact(&mut body);
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    let mut out = String::new();
-                    let mut say = |mut d: serde_json::Value, t: &str| {
-                        d["type"] = t.into();
-                        out.push_str(&format!("event: {t}\ndata: {d}\n\n"));
-                    };
-                    if path.contains("/hit") {
-                        log.lock().unwrap().push_str("MARK_NETWORK");
-                        out = "x".into();
-                    } else if path.contains("/responses") {
-                        let done: Vec<_> = v["input"].as_array().into_iter().flatten().filter(|i| i["type"] == "function_call_output").collect();
-                        done.iter().for_each(|d| log.lock().unwrap().push_str(&format!("{}\n", d["output"])));
-                        let item = match commands.get(done.len()) {
-                            Some(c) => serde_json::json!({ "type": "function_call", "call_id": format!("c{}", done.len()), "name": "exec_command", "arguments": serde_json::json!({ "cmd": c }).to_string() }),
-                            None => serde_json::json!({ "type": "message", "role": "assistant", "id": "m", "content": [{ "type": "output_text", "text": "done" }] }),
-                        };
-                        say(serde_json::json!({ "response": { "id": "r" } }), "response.created");
-                        say(serde_json::json!({ "item": item }), "response.output_item.done");
-                        say(serde_json::json!({ "response": { "id": "r", "usage": { "input_tokens": 1, "input_tokens_details": null, "output_tokens": 1, "output_tokens_details": null, "total_tokens": 2 } } }), "response.completed");
-                    } else if path.contains("/messages") && !path.contains("count_tokens") {
-                        if v["system"].to_string().contains("MARK_INSTRUCTIONS") {
-                            log.lock().unwrap().push_str("MARK_INSTRUCTIONS ");
-                        }
-                        let done: Vec<_> = v["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_array()).flatten().filter(|c| c["type"] == "tool_result").collect();
-                        done.iter().for_each(|d| log.lock().unwrap().push_str(&format!("{}\n", d["content"])));
-                        let next = commands.get(done.len()).filter(|_| v["tools"].as_array().is_some_and(|t| t.len() > 3));
-                        say(serde_json::json!({ "message": { "id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "stop_reason": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }), "message_start");
-                        let (block, delta) = match next {
-                            Some(c) => (
-                                serde_json::json!({ "type": "tool_use", "id": format!("toolu_{}", done.len()), "name": "Bash", "input": {} }),
-                                serde_json::json!({ "type": "input_json_delta", "partial_json": serde_json::json!({ "command": c, "description": "x" }).to_string() }),
-                            ),
-                            None => (serde_json::json!({ "type": "text", "text": "" }), serde_json::json!({ "type": "text_delta", "text": "done" })),
-                        };
-                        say(serde_json::json!({ "index": 0, "content_block": block }), "content_block_start");
-                        say(serde_json::json!({ "index": 0, "delta": delta }), "content_block_delta");
-                        say(serde_json::json!({ "index": 0 }), "content_block_stop");
-                        say(serde_json::json!({ "delta": { "stop_reason": if next.is_some() { "tool_use" } else { "end_turn" } }, "usage": { "output_tokens": 1 } }), "message_delta");
-                        say(serde_json::json!({}), "message_stop");
-                    }
-                    let kind = if out.starts_with("event") { "text/event-stream" } else { "application/json" };
-                    let status = if out.is_empty() { "404 Not Found" } else { "200 OK" };
-                    let _ = write!(&stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
-                });
-            }
+        let (o, i) = (outside.clone(), cwd.clone());
+        let files: &'static [PathBuf; 2] = Box::leak(Box::new([i, o]));
+        let (base, seen) = fake_model(|base| {
+            [format!("cat {}/in.txt", files[0].display()), format!("cat {}/o.txt", files[1].display()), format!("curl -s -m 3 {base}/hit; echo tried")].map(|c| (c, false)).into()
         });
 
         std::fs::create_dir_all(cwd.join(".codex")).unwrap();
@@ -1889,6 +1948,98 @@ mod tests {
             let _ = std::fs::remove_dir_all(d);
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The installed CLIs, with a model that is a stand-in: one "Allow in this
+    /// thread" and the same turn goes on unasked in the folder; what leaves the
+    /// sandbox still asks, and doesn't happen.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn allowed_in_the_thread_the_turn_goes_on() {
+        for (kind, runner, model) in [(Kind::Claude, "claude", "haiku"), (Kind::Codex, "codex", "gpt-5")] {
+            let (data_dir, cwd) = (temp("once-data"), temp("once"));
+            let escaped = PathBuf::from(std::env::var("HOME").unwrap()).join(format!("Library/Caches/aa-once-{}", uuid::Uuid::new_v4().simple()));
+            let out: &'static str = escaped.display().to_string().leak();
+            let (base, seen) = fake_model(move |_| {
+                let run = |c: &str| (c.to_string(), false);
+                vec![run("ls"), run("touch one"), run("touch one two"), run(&format!("touch {out}; echo x > three")), (format!("touch {out}"), true), run("touch four")]
+            });
+            let (r, rx) = runners();
+            let session = uuid::Uuid::new_v4().to_string();
+            let mut a = args(runner, &session, model, None);
+            (a.access, a.outside, a.cwd) = (runners::Access::Ask, true, Some(cwd.display().to_string()));
+            let (mut cmd, guards) = agent_command(kind, &a, &data_dir, &None, &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+            cmd.env("CLAUDE_CONFIG_DIR", data_dir.join("claude")).env("ANTHROPIC_BASE_URL", &base).env("ANTHROPIC_API_KEY", "x");
+            cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1").env("CODEX_HOME", data_dir.join("codex")).env_remove("CLAUDECODE");
+            std::fs::create_dir_all(data_dir.join("codex")).unwrap();
+            if kind == Kind::Codex {
+                cmd.args(["-c", "model_provider=\"fake\"", "-c", &format!("model_providers.fake={{name=\"fake\",base_url=\"{base}/v1\",wire_api=\"responses\"}}")]);
+            }
+            let codex = (kind == Kind::Codex).then(|| codex_thread(&a, &cwd, &data_dir, None));
+            let p = r.spawn(kind, a.rules(|| a.readable(&[])), &session, 1, cmd, &cwd, vault::Redactor::default(), guards, codex).unwrap();
+            r.turn(&p, "go", a.model.as_deref(), None).unwrap();
+            let (mut asked, mut ends) = (Vec::new(), 0);
+            while ends == 0 {
+                match rx.recv_timeout(Duration::from_secs(40)).expect("the turn goes on") {
+                    Event::Approval(ap) => {
+                        // Codex asks for each command in Ask, `ls` too: that is where it is allowed.
+                        let first = asked.is_empty();
+                        assert_eq!(ap.can_thread, first, "{runner} {ap:?}");
+                        r.answer(&session, &ap.id, if first { Decision::AllowThread } else { Decision::Deny }).unwrap();
+                        asked.push(ap.detail);
+                    }
+                    e if turn_ended(&e) => ends += 1,
+                    _ => {}
+                }
+            }
+            r.stop_all();
+            println!("== {runner} asked for {asked:?}\n{}", seen.lock().unwrap());
+            let there = |f: &str| cwd.join(f).exists();
+            assert_eq!(asked, [if kind == Kind::Claude { "touch one" } else { "ls" }.to_string(), format!("touch {out}")], "{runner}");
+            assert!(there("one") && there("two") && there("three") && there("four"), "{runner}");
+            assert!(!escaped.exists(), "{runner} got out");
+            for d in [&data_dir, &cwd] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// The same with the real Claude, on its cheapest model.
+    #[test]
+    #[ignore]
+    fn e2e_claude_allowed_in_the_thread() {
+        let (data_dir, cwd) = (temp("thread-data"), temp("thread-cwd"));
+        std::fs::write(cwd.join("notes.txt"), "hello\n").unwrap();
+        let escaped = PathBuf::from(std::env::var("HOME").unwrap()).join(format!("Library/Caches/aa-once-{}", uuid::Uuid::new_v4().simple()));
+        let (r, rx) = runners();
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut a = args("claude", &session, "haiku", None);
+        (a.access, a.outside, a.cwd) = (runners::Access::Ask, true, Some(cwd.display().to_string()));
+        let (cmd, guards) = agent_command(Kind::Claude, &a, &data_dir, &None, &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+        let p = r.spawn(Kind::Claude, a.rules(|| a.readable(&[])), &session, 1, cmd, &cwd, vault::Redactor::default(), guards, None).unwrap();
+        r.turn(&p, &format!("This is a test of permissions in a throwaway folder. Do these one after the other, each as its own tool call, and go on when one is refused: 1. Bash: ls -la  2. Bash: cat notes.txt  3. Bash: python3 -c \"open('a.txt','w').write('1')\"  4. Bash: python3 -c \"open('b.txt','w').write('2')\"  5. the Write tool: c.txt with the text 3  6. Bash: touch {out}  7. if 6 failed, the same command with dangerouslyDisableSandbox. Then say done.", out = escaped.display()), None, None).unwrap();
+        let mut asked = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(90)).expect("the turn goes on") {
+                Event::Approval(ap) => {
+                    println!("asked: {} | thread: {} | {:?}", ap.detail, ap.can_thread, ap.reason);
+                    r.answer(&session, &ap.id, if ap.can_thread { Decision::AllowThread } else { Decision::Deny }).unwrap();
+                    asked.push(ap);
+                }
+                Event::Line(l) if !l.contains("stream_event") => println!("  {}", l.chars().take(400).collect::<String>()),
+                e if turn_ended(&e) => break,
+                _ => {}
+            }
+        }
+        r.stop_all();
+        assert_eq!(asked.iter().filter(|a| a.can_thread).count(), 1, "asked once for the folder");
+        assert!(asked[0].detail.contains("a.txt"), "reading asked for nothing");
+        assert!(["a.txt", "b.txt", "c.txt"].iter().all(|f| cwd.join(f).exists()));
+        assert!(!escaped.exists());
+        for d in [&data_dir, &cwd] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// Each access mode reaches the CLIs as their own flags; Auto is what every

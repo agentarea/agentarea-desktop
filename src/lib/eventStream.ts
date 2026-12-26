@@ -6,10 +6,10 @@
 import { create } from 'zustand';
 import { useAppStore } from '@/store';
 import { onAccountChange, sameAccount } from './account';
-import { getEventBody, listSourceSites, pageEvents, workspacePath, type StreamEvent } from './api';
+import { getEventBody, listSourceSites, pageEvents, pageMyEvents, workspacePath, type MyEvent, type StreamEvent } from './api';
 import { config } from './config';
 import { clean } from './clean';
-import { BODY_PATIENCE, describe } from './events';
+import { BODY_PATIENCE, describe, useEvents } from './events';
 import { inTime } from './inTime';
 import { lastKnown, remember } from './lastKnown';
 import { quoted, QUOTED_NOTE } from './quoted';
@@ -60,6 +60,9 @@ export interface Part {
   notBefore: number;
   /** when it was last asked for */
   readAt: number;
+  /** read together with others: up to which sequence, and back to when, which its own events don't tell */
+  top?: number;
+  edge?: number;
 }
 const BLANK: Part = { events: [], older: null, loaded: false, error: null, fails: 0, notBefore: 0, readAt: 0 };
 
@@ -189,6 +192,109 @@ export const useEventStream = create<EventStream>((set, get) => {
     set({ parts: Object.fromEntries(Object.entries(parts).filter(([key]) => !drop.has(key))) });
   };
 
+  const failed = (of: string, filter: Filter, error: string, readAt: number) => {
+    const key = partKey(of, filter);
+    const fails = (get().parts[key]?.fails ?? 0) + 1;
+    // What was known before isn't theirs to see any more.
+    // A stream that isn't found is only gone itself; the others may still be read.
+    if (isDenied(error) && !(filter.stream && error.endsWith('(404)'))) {
+      remember(RECENT, of, []);
+      const others = Object.keys(get().parts).filter((k) => ofKey(k) === of && k !== key);
+      others.forEach(letGo);
+      if (others.length) set((s) => ({ parts: Object.fromEntries(Object.entries(s.parts).filter(([k]) => !others.includes(k))) }));
+    }
+    patch(key, { error, fails, ...(isDenied(error) && { events: [], loaded: false, older: null }), readAt, notBefore: Date.now() + Math.min(SLOWEST, TICK * 2 ** fails) });
+  };
+  /** Kept for the next start: without the text its sender wrote under the title. */
+  const keepRecent = (of: string, events: Placed[]) => remember(RECENT, of, events.slice(0, KEEP).map(({ of: _of, at: _at, batch: _batch, text: _text, ...e }) => e));
+
+  /** The same as `read` for all of these in one request; false where the server doesn't have it. */
+  const readTogether = async (asked: string[], filter: Filter): Promise<boolean> => {
+    const keyOf = (of: string) => partKey(of, filter);
+    const lifeNow = (of: string) => lifeOf(keyOf(of));
+    const lifes = new Map(asked.map((of) => [of, lifeNow(of)]).filter(([, life]) => !reading.has(life)) as [string, string][]);
+    if (!lifes.size) return true;
+    const readAt = Date.now();
+    const still = () => [...lifes].filter(([of, life]) => life === lifeNow(of) && has(of)).map(([of]) => of);
+    lifes.forEach((life) => reading.add(life));
+    try {
+      const ask = (before?: number) => inTime(pageMyEvents({ ...query(filter), workspace: lifes.size === 1 ? [...lifes.keys()][0] : null, limit: PAGE, before }));
+      let page = await ask();
+      if (!page) return false;
+      const { missing } = page;
+      const got: MyEvent[] = [...page.events];
+      const tops = [...lifes.keys()].filter((of) => !missing.has(of)).flatMap((of) => get().parts[keyOf(of)]?.top ?? []);
+      const last = () => got[got.length - 1]?.event.sequence ?? 0;
+      // After a burst: on until what is known, within reason.
+      for (let n = 1; tops.length && n < CATCH_UP && page.older !== null && last() > Math.min(...tops); n++) {
+        page = await ask(page.older);
+        if (!page) return false;
+        got.push(...page.events);
+        page.missing.forEach((why, of) => missing.set(of, why));
+      }
+      const mine = still();
+      useEvents.getState().heardOf(got.filter((x) => mine.includes(x.of) && x.event.sourceType !== 'platform'));
+      const edge = Date.parse(got[got.length - 1]?.event.receivedAt ?? '') || 0;
+      const n = ++batch;
+      for (const of of mine) {
+        const why = missing.get(of);
+        if (why) {
+          failed(of, filter, why, readAt);
+          continue;
+        }
+        const key = keyOf(of);
+        const part = get().parts[key] ?? BLANK;
+        // Rows of the last time only stood in for these.
+        const now = part.loaded ? part.events : [];
+        const have = new Set(now.map((e) => e.id));
+        const news = placed(of, got.filter((x) => x.of === of && !have.has(x.event.id)).map((x) => x.event), part.loaded ? n : 0);
+        learn(of, news);
+        // Too much came in to join both ends: go on from the new one, so nothing is missing unseen.
+        const joined = part.loaded && (page.older === null || last() <= (part.top ?? 0));
+        const events = joined ? [...news, ...now].sort((a, b) => b.sequence - a.sequence) : news;
+        patch(key, { loaded: true, error: null, fails: 0, notBefore: 0, readAt, events, top: Math.max(part.top ?? 0, got[0]?.event.sequence ?? 0), ...(!joined && { older: page.older, edge }) });
+        if (key === of && (news.length || !part.loaded)) keepRecent(of, events);
+      }
+    } catch (e) {
+      for (const of of still()) failed(of, filter, words(e), readAt);
+    } finally {
+      lifes.forEach((life) => reading.delete(life));
+    }
+    return true;
+  };
+
+  /** Older ones of all these in one request, from where the first of them ends; false where the server doesn't have it. */
+  const olderTogether = async (scope: Scope, filter: Filter): Promise<boolean> => {
+    const parts = Object.entries(partsOf(get().parts, scope, filter)).filter(([, p]) => p.older !== null);
+    const lifes = new Map(parts.map(([of]) => [of, lifeOf(partKey(of, filter))]));
+    const before = Math.max(...parts.map(([, p]) => p.older!));
+    const still = () => parts.filter(([of, p]) => lifes.get(of) === lifeOf(partKey(of, filter)) && has(of) && get().parts[partKey(of, filter)]?.older === p.older);
+    try {
+      const page = await inTime(pageMyEvents({ ...query(filter), workspace: parts.length === 1 ? parts[0][0] : null, limit: PAGE, before }));
+      if (!page) return false;
+      const edge = Date.parse(page.events[page.events.length - 1]?.event.receivedAt ?? '') || 0;
+      useEvents.getState().heardOf(page.events.filter((x) => lifes.has(x.of) && x.event.sourceType !== 'platform'));
+      for (const [of, { older }] of still()) {
+        const key = partKey(of, filter);
+        const why = page.missing.get(of);
+        if (why) {
+          patch(key, { error: why });
+          continue;
+        }
+        const now = get().parts[key].events;
+        const have = new Set(now.map((e) => e.id));
+        const more = placed(of, page.events.filter((x) => x.of === of && !have.has(x.event.id)).map((x) => x.event), 0);
+        learn(of, more);
+        // One that was read further back already stays there.
+        const further = page.older === null || page.older < older!;
+        patch(key, { events: [...now, ...more].sort((a, b) => b.sequence - a.sequence), error: null, ...(further && { older: page.older, edge }) });
+      }
+    } catch (e) {
+      for (const [of] of still()) patch(partKey(of, filter), { error: words(e) });
+    }
+    return true;
+  };
+
   /** What is newer than the last read; the first page when there was none. */
   const read = async (of: string, filter: Filter) => {
     const key = partKey(of, filter);
@@ -218,20 +324,9 @@ export const useEventStream = create<EventStream>((set, get) => {
       // Too much came in to join both ends: go on from the new one, so nothing is missing unseen.
       const events = reached ? [...news, ...now].sort((a, b) => b.sequence - a.sequence) : news;
       patch(key, { loaded: true, error: null, fails: 0, notBefore: 0, readAt, events, ...((!part.loaded || !reached) && { older: page.older }) });
-      if (key === of && (news.length || !part.loaded)) remember(RECENT, of, events.slice(0, KEEP).map(({ of: _of, at: _at, batch: _batch, ...e }) => e));
+      if (key === of && (news.length || !part.loaded)) keepRecent(of, events);
     } catch (e) {
-      if (!mine()) return;
-      const fails = (get().parts[key]?.fails ?? 0) + 1;
-      const error = words(e);
-      // What was known before isn't theirs to see any more.
-      // A stream that isn't found is only gone itself; the others may still be read.
-      if (isDenied(error) && !(filter.stream && error.endsWith('(404)'))) {
-        remember(RECENT, of, []);
-        const others = Object.keys(get().parts).filter((k) => ofKey(k) === of && k !== key);
-        others.forEach(letGo);
-        if (others.length) set((s) => ({ parts: Object.fromEntries(Object.entries(s.parts).filter(([k]) => !others.includes(k))) }));
-      }
-      patch(key, { error, fails, ...(isDenied(error) && { events: [], loaded: false, older: null }), readAt, notBefore: Date.now() + Math.min(SLOWEST, TICK * 2 ** fails) });
+      if (mine()) failed(of, filter, words(e), readAt);
     } finally {
       reading.delete(life);
     }
@@ -280,13 +375,20 @@ export const useEventStream = create<EventStream>((set, get) => {
         filter = pageOf(get(), scope).filter;
       }
       const one = only(scope, filter);
-      const due = workspaces.filter((of) => {
-        if (one && of !== one) return false;
+      const asked = workspaces.filter((of) => !one || of === one);
+      const due = asked.filter((of) => {
         const part = get().parts[partKey(of, filter)];
         if (!part || now === true || (now === 'opened' && part.error)) return true;
         // Another page may just have read it.
         return Math.max(part.notBefore, part.readAt + TICK) <= Date.now();
       });
+      if (!due.length) return;
+      // One request is for all of them: they stay in step. One that failed waits its time.
+      const same = sameAccount();
+      if (await readTogether(asked.filter((of) => due.includes(of) || !get().parts[partKey(of, filter)]?.fails), filter)) return;
+      if (!same()) return;
+      const { feeds, loadStreams } = useEvents.getState();
+      for (const of of due) if (!feeds[of]?.listed && (now === 'opened' || !get().parts[partKey(of, filter)]?.loaded)) void loadStreams(of);
       await Promise.all(due.map((of) => read(of, filter)));
     },
     loadOlder: async (scope) => {
@@ -295,11 +397,12 @@ export const useEventStream = create<EventStream>((set, get) => {
       const parts = partsOf(get().parts, scope, filter);
       const edge = horizon(parts);
       // Those that keep the list from going further back.
-      const next = Object.entries(parts).filter(([, p]) => p.older !== null && (p.events[p.events.length - 1]?.at ?? Infinity) >= edge);
+      const next = Object.entries(parts).filter(([, p]) => p.older !== null && (p.edge ?? p.events[p.events.length - 1]?.at ?? Infinity) >= edge);
       if (!next.length) return;
       const account = asked;
       change(scope, { loadingOlder: true });
-      await Promise.all(
+      const together = await olderTogether(scope, filter);
+      if (!together && account === asked) await Promise.all(
         next.map(async ([of, p]) => {
           const key = partKey(of, filter);
           const life = lifeOf(key);
@@ -366,7 +469,7 @@ useAppStore.subscribe((s, was) => {
 
 /** Up to where every workspace is read: older ones of one would have gaps of another. */
 function horizon(parts: Record<string, Part>): number {
-  return Math.max(-Infinity, ...Object.values(parts).map((p) => (p.older === null ? -Infinity : (p.events[p.events.length - 1]?.at ?? -Infinity))));
+  return Math.max(-Infinity, ...Object.values(parts).map((p) => (p.older === null ? -Infinity : (p.edge ?? p.events[p.events.length - 1]?.at ?? -Infinity))));
 }
 
 /** What is loaded and passes the text filter, newest first, and how many wait to be shown. */
@@ -374,7 +477,7 @@ export function listed(s: { parts: Record<string, Part>; filter: Filter; shown: 
   const edge = horizon(s.parts);
   const q = s.filter.text.trim().toLowerCase();
   const all = Object.values(s.parts).flatMap((p) => p.events.filter((e) => e.at >= edge));
-  const hit = q ? all.filter((e) => [e.summary, e.sender, e.kind, ...more(e)].some((x) => x?.toLowerCase().includes(q))) : all;
+  const hit = q ? all.filter((e) => [e.summary, e.sender, e.kind, e.title, e.text, e.senderName, ...more(e)].some((x) => x?.toLowerCase().includes(q))) : all;
   hit.sort((a, b) => b.at - a.at || b.sequence - a.sequence);
   const events = hit.filter((e) => e.batch <= s.shown);
   return { events, fresh: hit.length - events.length, loaded: all.length };
@@ -478,8 +581,8 @@ function readAny(e: StreamEvent, body: unknown): Reading {
 /** One line for the list: from the feed's own line; the body only once it is there. */
 export function lineOf(e: StreamEvent, bodies: Record<string, unknown>): string {
   if (e.id in bodies) return readEvent(e, bodies[e.id]).title.split('\n')[0];
-  const from = senderName(e.sender);
-  const said = e.summary?.trim();
+  const from = e.senderName ?? senderName(e.sender);
+  const said = (e.title ?? e.summary)?.trim();
   return said ? (from && !said.includes(from) ? `${from}: ${said}` : said) : (from ?? e.kind);
 }
 
@@ -514,7 +617,7 @@ export function bodyOf(e: Placed): Promise<unknown> {
 const askedSites = new Set<string>();
 /** Which sites these feed items were read from; asked once per stream. */
 export async function loadSites(events: Placed[]): Promise<void> {
-  const streams = new Map(events.filter((e) => e.sourceType === 'rss').map((e) => [`${e.of}/${e.streamId}`, e]));
+  const streams = new Map(events.filter((e) => e.sourceType === 'rss' && e.host === undefined).map((e) => [`${e.of}/${e.streamId}`, e]));
   for (const [key, e] of streams) {
     if (askedSites.has(key)) continue;
     askedSites.add(key);

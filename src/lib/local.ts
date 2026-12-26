@@ -43,9 +43,11 @@ export interface Approval {
   change?: { tool: string; input?: unknown; text?: string; length?: number } | null;
   /** whether "Allow for this session" is on offer */
   can_session: boolean;
+  /** whether "Allow in this thread" is: from then on the thread is in Auto */
+  can_thread: boolean;
 }
 
-export type Decision = 'allow' | 'allow_session' | 'deny';
+export type Decision = 'allow' | 'allow_session' | 'allow_thread' | 'deny';
 
 /** Where a thread is saved. */
 export interface Place {

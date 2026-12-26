@@ -8,6 +8,7 @@ import {
   Bell,
   KeyRound,
   LayoutGrid,
+  ListTodo,
   LogOut,
   Moon,
   PanelLeft,
@@ -18,6 +19,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { CostChip } from '@/components/CostChip';
 import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
@@ -46,6 +48,8 @@ import { AppView } from '@/components/AppView';
 import { EntityIcon } from '@/components/EntityIcon';
 import { usePinnedApps } from '@/lib/pinnedApps';
 import { FilesView } from '@/components/FilesView';
+import { TaskDialogs } from '@/components/TaskDialogs';
+import { TasksView } from '@/components/TasksView';
 import { CatalogView } from '@/components/CatalogView';
 import type { CatalogItem } from '@/data';
 import { SecretsView } from '@/components/SecretsView';
@@ -96,6 +100,7 @@ export default function App() {
       <UpdateBanner />
       <ConnectDialog />
       <ShareDialog />
+      <TaskDialogs />
       <ShareLinkPrompt />
     </div>
   );
@@ -253,7 +258,7 @@ function Workspace() {
     if (!connected) return;
     const load = () => {
       void loadInbox();
-      for (const id of workspaceIds ? workspaceIds.split(' ') : []) void useEvents.getState().refresh(id);
+      if (workspaceIds) void useEvents.getState().refresh(workspaceIds.split(' '));
     };
     load();
     const t = setInterval(load, 30_000);
@@ -468,6 +473,8 @@ function Workspace() {
                 ? 'Events'
                 : view === 'files'
                 ? 'Files'
+                : view === 'tasks'
+                ? 'Tasks'
                 : view === 'catalog'
                 ? 'Catalog'
                 : view === 'secrets'
@@ -484,6 +491,7 @@ function Workspace() {
             }
             maximized={view === 'threads' && maximized !== null}
             navOpen={navOpen}
+            cost={view === 'threads' && sole?.content?.kind === 'thread' && selected ? <CostChip session={selected} className="ml-2" /> : undefined}
             group={view === 'threads' && (groupOpen || split) ? <GroupBar canSave={paneList.length > 1} /> : undefined}
           />
         )}
@@ -493,6 +501,7 @@ function Workspace() {
         {isEvents(view) && <EventsPage of={view === 'events' ? '' : (workspaceId ?? '')} onOpenThread={openThread} />}
         {inInbox && <InboxView view="inbox" onOpenThread={openThread} back={narrow} onShowList={navOpen ? undefined : () => setNav('open')} />}
         {view === 'files' && <FilesView key={workspaceId} onUse={takeFile} />}
+        {view === 'tasks' && <TasksView key={workspaceId} onOpenThread={openThread} />}
         {view === 'catalog' && (
           <CatalogView key={workspaceId} onUseConnector={(id) => takeMember('mcp', id)} onUseSkill={(id) => takeMember('skill', id)} onAgent={takeAgent} />
         )}
@@ -556,8 +565,11 @@ function MainHeader({
   maximized,
   navOpen,
   group,
+  cost,
 }: {
   title?: string;
+  /** what the thread cost, after its title */
+  cost?: ReactNode;
   maximized: boolean;
   /** closed: the traffic lights, the sidebar toggle, Back and Forward sit over this header's left end */
   navOpen: boolean;
@@ -574,6 +586,7 @@ function MainHeader({
       {group || (
         <>
           {title && <span className="truncate text-compact font-medium text-foreground/80">{title}</span>}
+          {title && cost}
           {maximized && <span className="ml-2 shrink-0 text-meta text-muted-foreground-subtle">Esc to go back</span>}
         </>
       )}
@@ -924,6 +937,7 @@ function Sidebar({
         {(workspace || !railShown) && (
           <SidebarNavItem icon={Radio} label="Events" count={alerts} active={isEvents(view)} onClick={() => onChangeView(railShown ? 'workspace-events' : isEvents(view) ? view : 'events')} />
         )}
+        {(workspace || !railShown) && <SidebarNavItem icon={ListTodo} label="Tasks" active={view === 'tasks'} onClick={() => onChangeView('tasks')} />}
         <SidebarNavItem
           icon={LayoutGrid}
           label="Catalog"

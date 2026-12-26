@@ -72,8 +72,40 @@ export function label(key: string): string {
   return words.replace(/\b(id|url|ip|api|utm)\b/g, (w) => w.toUpperCase()).replace(/^./, (c) => c.toUpperCase());
 }
 
-/** What happened, in words: `pull_request.opened` is "Pull request opened". */
-export const kindName = (e: Pick<StreamEvent, 'kind' | 'sourceType'>) => (e.kind === 'item' ? (e.sourceType === 'rss' ? 'Feed item' : 'Item') : label(e.kind));
+const MAIL = ['imap', 'email', 'gmail', 'postmark'];
+/** Kinds an event has when nothing says what it is. */
+const UNSAID: Record<string, string> = { item: 'Posts and new entries', webhook: 'Webhooks without a kind', event: 'Events without a kind' };
+/** Kinds whose own name is for programs. */
+const PLAIN: Record<string, string> = {
+  callback_query: 'Button pressed',
+  inline_query: 'Inline search',
+  my_chat_member: 'Bot’s access changed',
+  chat_member: 'Member changed',
+  chat_join_request: 'Request to join',
+};
+/** What a link leads to, where its address tells. */
+function linked(card: Pick<EventCard, 'links'>): string | null {
+  const url = card.links[0]?.url;
+  if (!url) return null;
+  if (/\/(pull|pull-requests)\/\d+/.test(url.pathname)) return 'Pull request';
+  if (/\/merge_requests\/\d+/.test(url.pathname)) return 'Merge request';
+  return /\/issues?\/[\w-]*\d|\/browse\/[A-Z][A-Z\d]*-\d+/.test(url.pathname) ? 'Issue' : null;
+}
+
+/** What happened, in words: `pull_request.opened` is "Pull request opened". `stream`: the name of the one it is in, when known. */
+export function kindName(e: Pick<StreamEvent, 'kind' | 'sourceType'>, stream?: string | null, card?: Pick<EventCard, 'kind' | 'links'>): string {
+  const plain = PLAIN[e.kind];
+  if (plain) return plain;
+  if (MAIL.includes(e.sourceType ?? '') && /^(message_received|inbound)$/i.test(e.kind)) return 'Mail';
+  if (e.sourceType === 'slack' && e.kind === 'command') return 'Slash command';
+  if (e.sourceType === 'discord' && /^interaction\.\d+$/.test(e.kind)) return 'Interaction';
+  if (!(e.kind in UNSAID)) return label(e.kind);
+  if (e.sourceType === 'rss') return 'Post';
+  const own = card && (card.kind === 'message' ? 'Message' : card.kind === 'mail' ? 'Mail' : linked(card));
+  return own || (stream ? `New in ${stream}` : 'New entry');
+}
+/** A kind to filter by: of any source. */
+export const kindOption = (kind: string) => (kind.endsWith('.*') ? `${kindName({ kind: kind.slice(0, -2), sourceType: null })}: all` : (UNSAID[kind] ?? kindName({ kind, sourceType: null })));
 
 /** The words of HTML, its paragraphs apart. Parsed into a document that runs and loads nothing. */
 export function plainText(v: string | null): string | null {
@@ -221,7 +253,6 @@ function alert(e: StreamEvent, b: Json): Draft {
   };
 }
 
-const MAIL = ['imap', 'email', 'gmail', 'postmark'];
 function mail(e: StreamEvent, b: Json): Draft {
   return {
     ...BLANK,
@@ -243,7 +274,7 @@ function feed(e: StreamEvent, b: Json): Draft {
   return {
     ...BLANK,
     kind: 'feed',
-    title: str(b.title) ?? e.summary ?? first(text) ?? 'Item without a title',
+    title: str(b.title) ?? e.summary ?? first(text) ?? 'Without a title',
     author: str(b.author) ?? senderName(e.sender),
     text,
     links: [...(at ? [{ label: at.hostname === 't.me' ? 'Open in Telegram' : 'Open article', url: at }] : []), ...(talk ? [{ label: 'Open discussion', url: talk }] : [])],
@@ -297,13 +328,21 @@ function readAny(e: StreamEvent, body: unknown): EventCard {
     from = [b.event];
   } else if (e.sourceType === 'discord' && str(b.content)) {
     card = { ...BLANK, kind: 'message', title: first(str(b.content)) ?? 'Message', author: person(b.author), text: str(b.content) };
-  } else if (b.commonLabels || b.commonAnnotations || (e.kind.startsWith('alert.') && !e.summary)) card = alert(e, b);
+  } else if (b.commonLabels || b.commonAnnotations || (e.kind.startsWith('alert.') && (!e.summary || (!body && e.title !== undefined)))) card = alert(e, b);
   else if ((b.repository && typeof b.repository === 'object') || b.object_attributes || (e.sourceType === 'github' && !body)) card = code(e, b);
   else if (MAIL.includes(e.sourceType ?? '')) card = mail(e, b);
   else if (e.kind === 'item' || e.sourceType === 'rss') {
     card = feed(e, item);
     from = [item];
   } else card = other(e, b, body);
+  // Until its body is read, what the server read off it.
+  if (!body && e.title !== undefined) {
+    const title = plainText(e.title);
+    const text = plainText(e.text ?? null);
+    card.title = title ?? card.title;
+    card.text = card.kind === 'message' && title ? (text && !text.startsWith(title) ? `${title}\n${text}` : (text ?? title)) : text;
+    card.author = e.senderName ?? card.author;
+  }
   card.title = card.title.slice(0, 1000);
   if (card.text && card.text.length > MUCH) card.text = `${card.text.slice(0, MUCH)}…`;
   card.tags = [...new Set(card.tags)].slice(0, 40);

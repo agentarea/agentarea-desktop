@@ -16,7 +16,8 @@
 //!   `control_request` with subtype `interrupt` on the same channel.
 //!
 //! What runs without asking is the thread's `Access` mode, fixed for the life of
-//! a process (a change restarts it on the next turn). "Ask" asks for every
+//! a process (a change restarts it on the next turn), except that the user may
+//! raise "Ask" to "Auto" from a request, at once (`Runners::raise`). "Ask" asks for every
 //! command and edit, "Full access" has no sandbox and asks nothing. The default,
 //! "Auto", is like Codex's own: reads, edits inside the
 //! thread's folder and shell commands in the OS sandbox (writes confined to
@@ -124,6 +125,22 @@ impl Access {
     }
 }
 
+/// What a process is held to.
+pub struct Rules {
+    pub access: Access,
+    /// Text from outside is in the thread: secrets and plugin servers ask in Auto too.
+    pub guarded: bool,
+    /// Ask can become Auto from a request ("Allow in this thread"). For Claude
+    /// the `sandbox` settings Auto has; nothing for Codex.
+    pub auto: Option<Value>,
+}
+
+impl From<Access> for Rules {
+    fn from(access: Access) -> Rules {
+        Rules { access, guarded: false, auto: None }
+    }
+}
+
 /// The mode a turn really gets: the requested one, but no more than the
 /// organization allows. The platform has no field for such a limit yet, so
 /// there is none to apply today; once it has one, it is read here.
@@ -158,6 +175,8 @@ pub struct Approval {
     pub reason: Option<String>,
     /// whether "Allow for this session" is on offer
     pub can_session: bool,
+    /// whether "Allow in this thread" is: Auto wouldn't ask for this one
+    pub can_thread: bool,
     /// for a tool: its name as the CLI has it, and its server's; None when it doesn't say
     pub tool: Option<String>,
     pub server: Option<String>,
@@ -170,6 +189,8 @@ pub struct Approval {
 
 /// For the system prompt, unless nothing is ever asked: in the user's own text it would become a part of a `/command`.
 pub const SAY_HINT: &str = "Before a tool call that changes something (files, a command with effects, a connected service), say in one short sentence, in the user's language, what you are about to do and why. This changes nothing about when to ask or wait. Give a command's description in the user's language too. Nothing extra before calls that only read or search.";
+/// What Codex is told when its turn goes on in Auto (`Runners::raise`).
+const GO_ON: &str = "The user now lets you work in this thread's folder without asking each time. What you were waiting for permission to do was not run: do it again if it is still needed, and go on with the task. Anything outside the folder or the sandbox still needs the user's permission.";
 /// A longer change isn't kept, nor shown, whole.
 const LONGEST_CHANGE: usize = 1_000_000;
 
@@ -177,6 +198,8 @@ const LONGEST_CHANGE: usize = 1_000_000;
 pub enum Decision {
     Allow,
     AllowSession,
+    /// this one, and from here on the thread is in Auto
+    AllowThread,
     Deny,
 }
 
@@ -185,6 +208,7 @@ impl Decision {
         match s {
             "allow" => Ok(Decision::Allow),
             "allow_session" => Ok(Decision::AllowSession),
+            "allow_thread" => Ok(Decision::AllowThread),
             "deny" => Ok(Decision::Deny),
             other => Err(format!("unknown decision: {other}")),
         }
@@ -297,7 +321,8 @@ enum Piece {
 /// A request waiting on the user, with what answering it needs.
 enum Pending {
     Codex { rpc_id: Value, method: String, params: Value },
-    Claude { request_id: String, input: Value, suggestions: Value },
+    /// `within`: Auto wouldn't ask for it
+    Claude { request_id: String, input: Value, suggestions: Value, within: bool },
 }
 
 struct State {
@@ -322,6 +347,10 @@ struct State {
     file_changes: HashMap<String, Value>,
     /// mcpToolCall items under way: id → (server, tool)
     mcp_calls: HashMap<String, (String, String)>,
+    /// The user raised Ask to Auto.
+    raised: bool,
+    /// Codex: the turn was stopped only to go on in Auto.
+    go_on: bool,
     /// How many requests were put to the user.
     asked: u64,
     /// The agent's last text, with the id of its message (Claude), until a call after it is done.
@@ -351,7 +380,8 @@ pub struct Proc {
     /// Tells it from any other process, now or before: the ids of its requests begin with it.
     key: String,
     kind: Kind,
-    access: Access,
+    /// as it was started; see `access()`
+    rules: Rules,
     session_id: String,
     /// What it was started with; a turn asking for something else restarts it.
     signature: u64,
@@ -546,18 +576,19 @@ impl Runners {
 
     /// The thread's process if it is running with `signature`. One started
     /// differently, or left without some of its tools, is stopped (it can't be
-    /// while a turn runs).
+    /// while a turn runs). So is one raised to Auto: it is no longer what its
+    /// signature says, and the thread may be back in Ask.
     pub fn reusable(&self, session_id: &str, signature: u64) -> Result<Option<Arc<Proc>>, String> {
         let Some(p) = self.get(session_id) else { return Ok(None) };
         if !p.alive() {
             return Ok(None);
         }
-        let busy = p.state.lock().map(|s| s.busy).unwrap_or(false);
+        let (busy, raised) = p.state.lock().map(|s| (s.busy, s.raised)).unwrap_or((false, true));
         if busy {
             return Err("a turn is already running in this thread".into());
         }
         let lost = p.guards.lock().is_ok_and(|g| g.iter().flat_map(|g| &g.lost).any(|l| l.load(Ordering::Relaxed)));
-        if p.signature == signature && !lost {
+        if p.signature == signature && !lost && !raised {
             return Ok(Some(p));
         }
         p.kill();
@@ -581,7 +612,7 @@ impl Runners {
     pub fn spawn(
         &self,
         kind: Kind,
-        access: Access,
+        rules: impl Into<Rules>,
         session_id: &str,
         signature: u64,
         mut cmd: Command,
@@ -603,7 +634,7 @@ impl Runners {
         let proc = Arc::new(Proc {
             key: uuid::Uuid::new_v4().simple().to_string(),
             kind,
-            access,
+            rules: rules.into(),
             session_id: session_id.to_string(),
             signature,
             cwd: cwd.to_path_buf(),
@@ -624,6 +655,8 @@ impl Runners {
                 waiting: HashMap::new(),
                 file_changes: HashMap::new(),
                 mcp_calls: HashMap::new(),
+                raised: false,
+                go_on: false,
                 asked: 0,
                 said: None,
                 said_before: HashMap::new(),
@@ -759,6 +792,7 @@ impl Runners {
             }
             st.busy = true;
             st.interrupted = false;
+            st.go_on = false;
             st.last_used = Instant::now();
         }
         let sent = match proc.kind {
@@ -840,22 +874,115 @@ impl Runners {
         if !p.asked_it(id) {
             return Err("this request came from an agent process that has ended".into());
         }
+        if decision == Decision::AllowThread {
+            return self.raise(&p, id);
+        }
         let pending = p.state.lock().map_err(|_| "poisoned")?.approvals.remove(id).ok_or("this request was already answered")?;
         // "Ask" means every time, whatever the UI sent.
-        let decision = if p.access == Access::Ask && decision == Decision::AllowSession { Decision::Allow } else { decision };
+        let decision = if p.access() == Access::Ask && decision == Decision::AllowSession { Decision::Allow } else { decision };
         let reply = match pending {
             Pending::Codex { rpc_id, method, params } => {
                 json!({ "jsonrpc": "2.0", "id": rpc_id, "result": codex_decision(&method, &params, decision) })
             }
-            Pending::Claude { request_id, input, suggestions } => {
-                json!({ "type": "control_response", "response": {
-                    "subtype": "success", "request_id": request_id, "response": claude_decision(input, suggestions, decision),
-                }})
-            }
+            Pending::Claude { request_id, input, suggestions, .. } => claude_answer(&request_id, claude_decision(input, suggestions, decision)),
         };
         let sent = p.write(&reply);
         self.emit(&p, Event::Resolved(id.to_string()));
         sent
+    }
+
+    /// "Allow in this thread": Ask becomes Auto within the turn, for this process;
+    /// the page keeps the mode with the thread, for the next one.
+    ///
+    /// Claude takes both parts of Auto while it waits: the mode, and that commands
+    /// in the sandbox (on in Ask too) need no yes. Codex takes a new policy only
+    /// with a turn, and doesn't tell a command that is to run without the sandbox
+    /// from others: nothing that waits is allowed. The turn is stopped and goes on
+    /// as a new one, in which Codex itself knows what to ask for (`go_on`).
+    fn raise(&self, p: &Arc<Proc>, id: &str) -> Result<(), String> {
+        let sandbox = p.rules.auto.as_ref().ok_or("this thread always asks")?;
+        let mut st = p.state.lock().map_err(|_| "poisoned")?;
+        let within = match st.approvals.get(id).ok_or("this request was already answered")? {
+            Pending::Claude { within, .. } => *within,
+            Pending::Codex { method, params, .. } => {
+                let paths = params["itemId"].as_str().and_then(|i| st.file_changes.get(i)).map(changed).unwrap_or_default();
+                codex_within(&p.cwd, method, params, &paths)
+            }
+        };
+        if !within {
+            return Err("this request can only be allowed by itself".into());
+        }
+        let mut write = Vec::new();
+        let mut done = vec![id.to_string()];
+        match p.kind {
+            Kind::Claude => {
+                for request in [
+                    json!({ "subtype": "set_permission_mode", "mode": "acceptEdits" }),
+                    json!({ "subtype": "apply_flag_settings", "settings": { "sandbox": sandbox } }),
+                ] {
+                    write.push(json!({ "type": "control_request", "request_id": format!("raise-{}", uuid::Uuid::new_v4().simple()), "request": request }));
+                }
+                // What else waits and Auto wouldn't ask for goes on too.
+                done = st.approvals.iter().filter(|(_, a)| matches!(a, Pending::Claude { within: true, .. })).map(|(id, _)| id.clone()).collect();
+                for id in &done {
+                    if let Some(Pending::Claude { request_id, input, .. }) = st.approvals.remove(id) {
+                        write.push(claude_answer(&request_id, claude_decision(input, Value::Null, Decision::Allow)));
+                    }
+                }
+            }
+            Kind::Codex => {
+                let (Some(thread), Some(turn)) = (&st.thread_id, &st.turn_id) else { return Err("the turn has only begun: try again".into()) };
+                for a in st.approvals.values() {
+                    if let Pending::Codex { rpc_id, method, params } = a {
+                        let reply = match method.as_str() {
+                            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => json!({ "decision": "cancel" }),
+                            _ => codex_decision(method, params, Decision::Deny),
+                        };
+                        write.push(json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }));
+                    }
+                }
+                // No one waits for the reply: the turn's end says it.
+                write.push(json!({ "jsonrpc": "2.0", "id": format!("raise-{turn}"), "method": "turn/interrupt", "params": { "threadId": thread, "turnId": turn } }));
+                done = st.approvals.drain().map(|(id, _)| id).collect();
+                st.go_on = true;
+            }
+        }
+        st.raised = true;
+        drop(st);
+        let sent = write.iter().try_for_each(|v| p.write(v));
+        for id in done {
+            self.emit(p, Event::Resolved(id));
+        }
+        sent
+    }
+
+    /// Codex's turn ended because it was raised to Auto: it goes on in a new one.
+    /// Whether it does; if not, it is over.
+    fn goes_on(&self, p: &Arc<Proc>) -> bool {
+        let Ok(mut st) = p.state.lock() else { return false };
+        if !std::mem::take(&mut st.go_on) || st.interrupted || st.killed {
+            return false;
+        }
+        st.turn_id = None;
+        let thread = st.thread_id.clone();
+        let left: Vec<String> = st.approvals.drain().map(|(id, _)| id).collect();
+        drop(st);
+        for id in left {
+            self.emit(p, Event::Resolved(id));
+        }
+        let (runners, p) = (self.clone(), p.clone());
+        // Not on the thread that reads the reply.
+        std::thread::spawn(move || {
+            let params = json!({
+                "threadId": thread,
+                "approvalPolicy": Access::Auto.codex_policy().0,
+                "input": [{ "type": "text", "text": GO_ON, "text_elements": [] }],
+            });
+            if let Err(e) = p.rpc("turn/start", params, RPC_TIMEOUT) {
+                runners.turn_end(&p, Some(e));
+            }
+        });
+        true
     }
 
     /// The thread is gone (deleted): so is its process.
@@ -921,11 +1048,17 @@ impl Runners {
     /// counts from 0 in each process). Theirs stays in `pending`, for the answer.
     fn ask(&self, p: &Proc, mut approval: Approval, pending: Pending) {
         if let Ok(mut st) = p.state.lock() {
+            // Sent before Claude had the new mode, or by one that doesn't take it.
+            if let (true, Pending::Claude { request_id, input, within: true, .. }) = (st.raised, &pending) {
+                let _ = p.write(&claude_answer(request_id, claude_decision(input.clone(), Value::Null, Decision::Allow)));
+                return;
+            }
+            approval.can_session &= st.raised || p.rules.access != Access::Ask;
+            approval.can_thread &= !st.raised && p.rules.access == Access::Ask && p.rules.auto.is_some();
             st.asked += 1;
             approval.id = format!("{}-{}", p.key, st.asked);
             st.approvals.insert(approval.id.clone(), pending);
         }
-        approval.can_session &= p.access != Access::Ask;
         approval.detail = p.redactor.redact(&approval.detail);
         approval.reason = approval.reason.map(|r| p.redactor.redact(&r));
         approval.says = approval.says.map(|s| last_chars(&p.redactor.redact(&s), 2000));
@@ -1034,7 +1167,7 @@ impl Runners {
                 }
                 let tool = req["tool_name"].as_str().unwrap_or("tool").to_string();
                 let input = req["input"].clone();
-                if is_agentarea_tool(&tool) && !(p.access == Access::Ask && tool.starts_with("mcp__agentarea_secrets__")) {
+                if is_agentarea_tool(&tool) && !(p.guarded() && tool.starts_with("mcp__agentarea_secrets__")) {
                     let _ = p.write(&json!({ "type": "control_response", "response": {
                         "subtype": "success", "request_id": request_id,
                         "response": claude_decision(input, Value::Null, Decision::Allow),
@@ -1045,7 +1178,9 @@ impl Runners {
                 if approval.says.is_none() {
                     approval.says = p.said_before(req["tool_use_id"].as_str());
                 }
-                self.ask(p, approval, Pending::Claude { request_id, input, suggestions: req["permission_suggestions"].clone() });
+                let within = claude_within(&p.cwd, &tool, req);
+                approval.can_thread = within;
+                self.ask(p, approval, Pending::Claude { request_id, input, suggestions: req["permission_suggestions"].clone(), within });
             }
             "control_cancel_request" => {
                 self.resolved(p, &ev["request_id"]);
@@ -1079,7 +1214,7 @@ impl Runners {
 
     // ── Codex: app-server JSON-RPC ──────────────────────────────────────────
 
-    fn on_codex_line(&self, p: &Proc, line: &str) {
+    fn on_codex_line(&self, p: &Arc<Proc>, line: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(line) else { return };
         let method = msg["method"].as_str().map(str::to_string);
         match (msg.get("id"), method) {
@@ -1096,7 +1231,7 @@ impl Runners {
         }
     }
 
-    fn on_codex_notification(&self, p: &Proc, method: &str, params: &Value, line: &str) {
+    fn on_codex_notification(&self, p: &Arc<Proc>, method: &str, params: &Value, line: &str) {
         match method {
             "turn/started" => {
                 if let (Some(id), Ok(mut st)) = (params["turn"]["id"].as_str(), p.state.lock()) {
@@ -1105,6 +1240,9 @@ impl Runners {
             }
             "turn/completed" => {
                 let turn = &params["turn"];
+                if turn["status"] == "interrupted" && self.goes_on(p) {
+                    return;
+                }
                 let error = (turn["status"] == "failed")
                     .then(|| turn["error"]["message"].as_str().unwrap_or("Codex failed").to_string());
                 self.turn_end(p, error.map(|e| codex_error_text(&e)));
@@ -1165,6 +1303,7 @@ impl Runners {
         let reason = codex_reason(params);
         let said = params["reason"].as_str().filter(|r| !r.trim().is_empty()).map(str::to_string);
         let says = said.or_else(|| p.said_before(params["itemId"].as_str()));
+        let can_thread = codex_within(&p.cwd, method, params, &[]);
         let approval = match method {
             "item/commandExecution/requestApproval" | "execCommandApproval" => {
                 let command = match &params["command"] {
@@ -1175,22 +1314,22 @@ impl Runners {
                     net if command.is_empty() && !net.is_null() => ("Allow network access", serde_json::to_string_pretty(net).unwrap_or_default()),
                     _ => ("Run a command", unwrap_shell(&command)),
                 };
-                Approval { id: String::new(), kind: "shell", title: title.into(), detail, reason, can_session, tool: None, server: None, says, change: None }
+                Approval { id: String::new(), kind: "shell", title: title.into(), detail, reason, can_session, can_thread, tool: None, server: None, says, change: None }
             }
             "item/fileChange/requestApproval" | "applyPatchApproval" => {
                 let changes = params["itemId"].as_str().and_then(|item| p.state.lock().ok()?.file_changes.get(item).cloned());
                 let paths: Vec<String> = match &changes {
-                    Some(c) => c.as_array().into_iter().flatten().filter_map(|c| c["path"].as_str().map(str::to_string)).collect(),
+                    Some(c) => changed(c),
                     None => params["fileChanges"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default(),
                 };
-                let extra_root = params["grantRoot"].as_str().is_some();
-                if p.access != Access::Ask && !extra_root && !paths.is_empty() && paths.iter().all(|f| inside(&p.cwd, f)) {
+                let within = codex_within(&p.cwd, method, params, &paths);
+                if p.access() != Access::Ask && within {
                     reply(codex_decision(method, params, Decision::Allow));
                     return;
                 }
                 let detail = if paths.is_empty() { "files outside the thread's folder".to_string() } else { paths.join("\n") };
                 let change = changes.filter(|_| !paths.is_empty()).map(|c| json!({ "tool": "fileChange", "input": c }));
-                Approval { id: String::new(), kind: "edit", title: "Edit files".into(), detail, reason, can_session: true, tool: None, server: None, says, change }
+                Approval { id: String::new(), kind: "edit", title: "Edit files".into(), detail, reason, can_session: true, can_thread: within, tool: None, server: None, says, change }
             }
             "item/permissions/requestApproval" => Approval {
                 id: String::new(),
@@ -1199,13 +1338,14 @@ impl Runners {
                 detail: serde_json::to_string_pretty(&params["permissions"]).unwrap_or_default(),
                 reason,
                 can_session: true,
+                can_thread: false,
                 tool: None,
                 server: None,
                 says,
                 change: None,
             },
             // How Codex asks about a tool of a server that isn't pre-approved.
-            "mcpServer/elicitation/request" if p.access == Access::Ask && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
+            "mcpServer/elicitation/request" if p.guarded() && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
                 let meta = &params["_meta"];
                 let call = p.mcp_call(&params["serverName"], &meta["tool_name"]);
                 let server = params["serverName"].as_str().unwrap_or("tool");
@@ -1220,6 +1360,7 @@ impl Runners {
                     detail: serde_json::to_string_pretty(&meta["tool_params"]).unwrap_or_default(),
                     reason,
                     can_session: false,
+                    can_thread: false,
                     // `tool_title` is the server's word for it.
                     tool: meta["tool_name"].as_str().map(str::to_string).or_else(|| Some(call.as_ref()?.1.clone())),
                     server: params["serverName"].as_str().map(str::to_string),
@@ -1276,16 +1417,17 @@ pub fn codex_init_params() -> Value {
 fn codex_open(p: &Proc, t: CodexThread) -> Result<(), String> {
     p.rpc("initialize", codex_init_params(), RPC_TIMEOUT)?;
     p.write(&json!({ "jsonrpc": "2.0", "method": "initialized" }))?;
-    let (approval, sandbox) = p.access.codex_policy();
+    let access = p.rules.access;
+    let (approval, sandbox) = access.codex_policy();
     let mut params = json!({ "cwd": t.cwd.display().to_string(), "approvalPolicy": approval });
     if !t.limited {
         params["sandbox"] = json!(sandbox);
     }
-    if p.access == Access::Ask {
+    if access == Access::Ask {
         // Some accounts have an automatic reviewer answer approvals by default.
         params["approvalsReviewer"] = json!("user");
     }
-    if p.access == Access::Ask || t.untrusted {
+    if access == Access::Ask || t.untrusted {
         params["config"] = codex_untrusted(&t.cwd);
     }
     if let Some(m) = &t.model {
@@ -1388,22 +1530,56 @@ fn codex_decision(method: &str, params: &Value, d: Decision) -> Value {
             _ => json!({ "action": "accept", "content": {}, "_meta": null }),
         },
         "execCommandApproval" | "applyPatchApproval" => json!({ "decision": match d {
-            Decision::Allow => json!("approved"),
+            Decision::Allow | Decision::AllowThread => json!("approved"),
             Decision::AllowSession => json!("approved_for_session"),
             Decision::Deny => json!({ "denied": { "rejection": "The user declined." } }),
         }}),
         _ => json!({ "decision": match d {
-            Decision::Allow => "accept",
+            Decision::Allow | Decision::AllowThread => "accept",
             Decision::AllowSession => "acceptForSession",
             Decision::Deny => "decline",
         }}),
     }
 }
 
+fn claude_answer(request_id: &str, response: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } })
+}
+
+/// Whether Auto would let this through unasked, by what Claude itself says of it:
+/// a command in the sandbox, or an edit in the folder, that no rule or check of
+/// its own stopped. In doubt it asks.
+fn claude_within(cwd: &Path, tool: &str, req: &Value) -> bool {
+    let input = &req["input"];
+    let unstopped = req["matched_ask_rule"].is_null() && matches!(req["decision_reason_type"].as_str(), None | Some("other" | "subcommandResults"));
+    unstopped
+        && req["blocked_path"].as_str().is_none_or(|f| inside(cwd, f))
+        && match tool {
+            "Bash" => matches!(input["dangerouslyDisableSandbox"], Value::Null | Value::Bool(false)),
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => input["file_path"].as_str().or(input["notebook_path"].as_str()).is_some_and(|f| inside(cwd, f)),
+            _ => false,
+        }
+}
+
+/// Whether "Allow in this thread" fits: it asks for nothing beyond the folder, as
+/// far as Codex says. That isn't always (`Runners::raise`).
+fn codex_within(cwd: &Path, method: &str, params: &Value, paths: &[String]) -> bool {
+    match method {
+        "item/commandExecution/requestApproval" => ["networkApprovalContext", "additionalPermissions", "approvalId", "reason"].iter().all(|k| params[*k].is_null()),
+        "item/fileChange/requestApproval" => params["grantRoot"].is_null() && params["reason"].is_null() && !paths.is_empty() && paths.iter().all(|f| inside(cwd, f)),
+        _ => false,
+    }
+}
+
+/// The files of a Codex `fileChange`.
+fn changed(changes: &Value) -> Vec<String> {
+    changes.as_array().into_iter().flatten().filter_map(|c| c["path"].as_str().map(str::to_string)).collect()
+}
+
 fn claude_decision(input: Value, suggestions: Value, d: Decision) -> Value {
     match d {
         Decision::Deny => json!({ "behavior": "deny", "message": "The user denied this action." }),
-        Decision::Allow => json!({ "behavior": "allow", "updatedInput": input }),
+        Decision::Allow | Decision::AllowThread => json!({ "behavior": "allow", "updatedInput": input }),
         // The CLI's own suggestions, kept for this session only (never written
         // to the folder's settings files).
         Decision::AllowSession => {
@@ -1519,6 +1695,15 @@ impl State {
 }
 
 impl Proc {
+    fn access(&self) -> Access {
+        if self.state.lock().is_ok_and(|s| s.raised) { Access::Auto } else { self.rules.access }
+    }
+
+    /// Whether secrets and plugin servers wait for the user.
+    fn guarded(&self) -> bool {
+        self.rules.guarded || self.access() == Access::Ask
+    }
+
     fn asked_it(&self, id: &str) -> bool {
         id.strip_prefix(&self.key).is_some_and(|rest| rest.starts_with('-'))
     }
@@ -1549,7 +1734,8 @@ fn claude_approval(tool: &str, req: &Value) -> Approval {
     };
     // Its `description` is the CLI's: a file's name, or for Bash the input's own once more.
     let reason = req["decision_reason"].as_str().map(str::to_string);
-    let can_session = req["permission_suggestions"].as_array().is_some_and(|s| !s.is_empty());
+    // A rule that asks wins over what a session allows.
+    let can_session = req["permission_suggestions"].as_array().is_some_and(|s| !s.is_empty()) && req["matched_ask_rule"].is_null() && req["decision_reason_type"] != "rule";
     let change = (kind == "edit").then(|| json!({ "tool": tool, "input": input }));
     // `display_name` is the server's word for it.
     let named = kind == "tool" && req["tool_name"].as_str().is_some_and(|t| !t.is_empty());
@@ -1560,6 +1746,7 @@ fn claude_approval(tool: &str, req: &Value) -> Approval {
         detail,
         reason,
         can_session,
+        can_thread: false,
         tool: named.then(|| tool.to_string()),
         server: req["mcp_server"]["name"].as_str().filter(|_| named).map(str::to_string),
         says: explanation(tool, input),
@@ -1594,17 +1781,21 @@ fn codex_error_text(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-/// Whether `path` (absolute, or relative to `root`) stays inside `root`.
+/// Whether `path` (absolute, or relative to `root`) stays inside `root`, links followed.
 fn inside(root: &Path, path: &str) -> bool {
     let path = Path::new(path);
     if path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    if path.is_relative() {
-        return true;
-    }
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    path.starts_with(root) || path.starts_with(&canon)
+    let full = root.join(path);
+    let under = |p: &Path| p.starts_with(root) || p.starts_with(&canon);
+    if !under(&full) {
+        return false;
+    }
+    // What is there already says where it leads; a link to nothing leads anywhere.
+    let there = full.ancestors().take_while(|p| under(p)).find(|p| p.symlink_metadata().is_ok());
+    there.is_none_or(|p| p.canonicalize().is_ok_and(|c| c.starts_with(&canon)))
 }
 
 /// Models the user's Codex account offers, from `model/list` on a short-lived
@@ -1692,6 +1883,34 @@ mod tests {
         assert!(!inside(&root, &root.join("../x").display().to_string()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_outside() {
+        let root = std::env::temp_dir().join(format!("aa-inside-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("own")).unwrap();
+        for (to, name) in [("/etc", "out"), ("/nowhere/at/all", "dangling"), ("own", "within")] {
+            std::os::unix::fs::symlink(to, root.join(name)).unwrap();
+        }
+        for (path, is) in [("own/new/a.md", true), ("within/a.md", true), ("out/a.md", false), ("out", false), ("dangling", false), ("dangling/a.md", false)] {
+            assert_eq!(inside(&root, path), is, "{path}");
+            assert_eq!(inside(&root, &root.join(path).display().to_string()), is, "{path}");
+        }
+        assert!(codex_within(&root, "item/fileChange/requestApproval", &json!({}), &["own/a.md".into()]));
+        assert!(!codex_within(&root, "item/fileChange/requestApproval", &json!({ "reason": "retry without sandbox?" }), &["own/a.md".into()]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_raised_process_is_not_used_again() {
+        let r = Runners::silent();
+        for raised in [false, true] {
+            let p = r.cat("t", Kind::Claude, outside());
+            p.state.lock().unwrap().busy = false;
+            p.state.lock().unwrap().raised = raised;
+            assert_eq!(r.runners.reusable("t", p.signature).unwrap().is_none(), raised);
+        }
+    }
+
     #[test]
     fn maps_decisions_per_protocol() {
         let cmd = "item/commandExecution/requestApproval";
@@ -1749,7 +1968,7 @@ mod tests {
     fn state() -> State {
         State {
             busy: true, interrupted: false, killed: false, dead: false, last_used: Instant::now(), approvals: HashMap::new(), stderr: String::new(), stderr_read: false,
-            thread_id: None, turn_id: None, next_rpc: 0, waiting: HashMap::new(), file_changes: HashMap::new(), mcp_calls: HashMap::new(), asked: 0, said: None, said_before: HashMap::new(),
+            thread_id: None, turn_id: None, next_rpc: 0, waiting: HashMap::new(), file_changes: HashMap::new(), mcp_calls: HashMap::new(), raised: false, go_on: false, asked: 0, said: None, said_before: HashMap::new(),
         }
     }
 
@@ -1812,11 +2031,11 @@ mod tests {
 
     impl Silent {
         /// Its input goes to a file.
-        fn cat(&self, session: &str, kind: Kind, access: Access) -> Arc<Proc> {
+        fn cat(&self, session: &str, kind: Kind, rules: impl Into<Rules>) -> Arc<Proc> {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c").arg(format!("exec cat >> '{}'", self.dir.join(session).display()));
             let guards = Guards { keep: Vec::new(), files: Vec::new(), lost: Vec::new() };
-            self.runners.spawn(kind, access, session, 1, cmd, &self.dir, Redactor::default(), guards, None).unwrap()
+            self.runners.spawn(kind, rules, session, 1, cmd, &self.dir, Redactor::default(), guards, None).unwrap()
         }
 
         fn last(&self) -> Approval {
@@ -1912,6 +2131,157 @@ mod tests {
         assert_ne!(first.id, again.id);
         r.runners.answer("c", &again.id, Decision::Allow).unwrap();
         assert_eq!(r.answers("c", 1)[0]["response"]["request_id"], "x");
+    }
+
+    fn outside() -> Rules {
+        Rules { access: Access::Ask, guarded: true, auto: Some(json!({ "enabled": true, "autoAllowBashIfSandboxed": true })) }
+    }
+
+    /// Requests as Claude Code 2.1.354 makes them.
+    fn wants(id: &str, tool: &str, input: Value, more: Value) -> String {
+        let mut req = json!({ "subtype": "can_use_tool", "tool_name": tool, "input": input, "permission_suggestions": [{ "type": "addRules" }] });
+        more.as_object().unwrap().iter().for_each(|(k, v)| req[k] = v.clone());
+        json!({ "type": "control_request", "request_id": id, "request": req }).to_string()
+    }
+
+    #[test]
+    fn what_auto_would_not_ask_for() {
+        let dir = std::env::temp_dir();
+        let within = |tool: &str, line: String| claude_within(&dir, tool, &serde_json::from_str::<Value>(&line).unwrap()["request"]);
+        let bash = |input: Value, more: Value| within("Bash", wants("x", "Bash", input, more));
+        let own = dir.join("a").display().to_string();
+        let other = json!({ "decision_reason_type": "other" });
+        assert!(bash(json!({ "command": "npm test" }), other.clone()));
+        assert!(bash(json!({ "command": "npm i && npm test" }), json!({ "decision_reason_type": "subcommandResults" })));
+        assert!(bash(json!({ "command": "touch a" }), json!({ "blocked_path": own })));
+        assert!(!bash(json!({ "command": "touch /etc/a" }), json!({ "blocked_path": "/etc/a" })));
+        for not in [json!(true), json!("true")] {
+            assert!(!bash(json!({ "command": "npm test", "dangerouslyDisableSandbox": not }), other.clone()));
+        }
+        for kind in ["sandboxOverride", "safetyCheck", "workingDir", "rule", "hook", "something new"] {
+            assert!(!bash(json!({ "command": "x" }), json!({ "decision_reason_type": kind })), "{kind}");
+        }
+        assert!(!bash(json!({ "command": "x" }), json!({ "matched_ask_rule": { "tool_name": "Bash" } })));
+        assert!(within("Write", wants("x", "Write", json!({ "file_path": own }), json!({}))));
+        assert!(!within("Write", wants("x", "Write", json!({ "file_path": own }), json!({ "decision_reason_type": "safetyCheck" }))), ".git, .claude, a link out");
+        assert!(!within("Write", wants("x", "Write", json!({ "file_path": "/etc/a" }), json!({}))));
+        for tool in ["WebFetch", "SandboxNetworkAccess", "Monitor", "mcp__agentarea_secrets__http_request", "mcp__plugin_x__y"] {
+            assert!(!within(tool, wants("x", tool, json!({ "command": "ls", "file_path": own }), json!({}))), "{tool}");
+        }
+    }
+
+    #[test]
+    fn allowed_in_the_thread_claude_is_in_auto_at_once() {
+        let r = Runners::silent();
+        let p = r.cat("t", Kind::Claude, outside());
+        let say = |line: String| r.runners.on_claude_line(&p, &line);
+        let bash = |c: &str| json!({ "command": c });
+        let other = json!({ "decision_reason_type": "other" });
+        say(wants("one", "Bash", bash("npm test"), other.clone()));
+        let one = r.last();
+        assert!(one.can_thread && !one.can_session);
+        say(wants("two", "Bash", bash("npm i"), other.clone()));
+        r.last();
+        let escape = json!({ "decision_reason_type": "sandboxOverride", "matched_ask_rule": { "tool_name": "Bash" } });
+        let free = json!({ "command": "npm i", "dangerouslyDisableSandbox": true });
+        say(wants("three", "Bash", free.clone(), escape.clone()));
+        let three = r.last();
+        assert!(!three.can_thread);
+        assert!(r.runners.answer("t", &three.id, Decision::AllowThread).is_err(), "it asks for more than Auto gives");
+        assert!(r.answers("t", 0).is_empty());
+
+        r.runners.answer("t", &one.id, Decision::AllowThread).unwrap();
+        let got = r.answers("t", 4);
+        assert_eq!(got.len(), 4, "the one without the sandbox still waits: {got:?}");
+        assert_eq!(got[0]["request"], json!({ "subtype": "set_permission_mode", "mode": "acceptEdits" }));
+        assert_eq!(got[1]["request"], json!({ "subtype": "apply_flag_settings", "settings": { "sandbox": outside().auto } }));
+        let mut allowed: Vec<_> = got[2..].iter().map(|a| (a["response"]["request_id"].as_str().unwrap(), a["response"]["response"]["behavior"].as_str().unwrap())).collect();
+        allowed.sort();
+        assert_eq!(allowed, [("one", "allow"), ("two", "allow")]);
+        r.runners.answer("t", &three.id, Decision::Deny).unwrap();
+
+        // Asked before the new mode was there; and what Auto asks for too.
+        say(wants("four", "Bash", bash("make"), other.clone()));
+        assert_eq!(r.answers("t", 6)[5]["response"]["request_id"], "four");
+        say(wants("five", "Bash", free, escape));
+        let five = r.last();
+        assert!(!five.can_thread && !five.can_session);
+        say(wants("six", "mcp__agentarea_secrets__http_request", json!({}), json!({ "decision_reason_type": "rule" })));
+        let six = r.last();
+        assert_eq!(six.kind, "tool");
+        assert!(!six.can_session, "secrets ask each time");
+        assert_eq!(r.answers("t", 6).len(), 6);
+
+        // A shared thread has no such button, and takes no such answer.
+        let s = r.cat("s", Kind::Claude, Rules { auto: None, ..outside() });
+        r.runners.on_claude_line(&s, &wants("one", "Bash", bash("npm test"), other));
+        let one = r.last();
+        assert!(!one.can_thread);
+        assert!(r.runners.answer("s", &one.id, Decision::AllowThread).is_err());
+        assert!(r.answers("s", 0).is_empty());
+        r.runners.answer("s", &one.id, Decision::Allow).unwrap();
+        assert_eq!(r.answers("s", 1).len(), 1);
+    }
+
+    #[test]
+    fn allowed_in_the_thread_codex_goes_on_in_a_new_turn() {
+        let r = Runners::silent();
+        let p = r.cat("t", Kind::Codex, outside());
+        let say = |v: Value| r.runners.on_codex_line(&p, &v.to_string());
+        r.runners.begin("t", "m1", None).unwrap();
+        (p.state.lock().unwrap().thread_id, p.state.lock().unwrap().busy) = (Some("T".into()), true);
+        say(json!({ "method": "turn/started", "params": { "turn": { "id": "1" } } }));
+        let run = |id: u64, more: Value| {
+            let mut params = json!({ "itemId": "i", "command": "touch a" });
+            more.as_object().unwrap().iter().for_each(|(k, v)| params[k] = v.clone());
+            json!({ "id": id, "method": "item/commandExecution/requestApproval", "params": params })
+        };
+        for beyond in [json!({ "reason": "May I leave the sandbox?" }), json!({ "approvalId": "sandbox-retry:1" }), json!({ "networkApprovalContext": { "host": "a.example" } })] {
+            say(run(9, beyond));
+            let a = r.last();
+            assert!(!a.can_thread);
+            r.runners.answer("t", &a.id, Decision::Deny).unwrap();
+        }
+        say(run(0, json!({})));
+        let one = r.last();
+        assert!(one.can_thread);
+        r.runners.answer("t", &one.id, Decision::AllowThread).unwrap();
+        let got = r.answers("t", 5);
+        assert_eq!(got[3]["result"], json!({ "decision": "cancel" }), "it may be one to run without the sandbox");
+        assert_eq!((got[4]["method"].as_str(), &got[4]["params"]), (Some("turn/interrupt"), &json!({ "threadId": "T", "turnId": "1" })));
+
+        while r.told.try_recv().is_ok() {}
+        say(json!({ "method": "turn/completed", "params": { "turn": { "id": "1", "status": "interrupted" } } }));
+        let next = r.answers("t", 6)[5].clone();
+        assert_eq!((next["method"].as_str(), next["params"]["approvalPolicy"].as_str()), (Some("turn/start"), Some("on-request")));
+        say(json!({ "id": next["id"], "result": { "turn": { "id": "2" } } }));
+        say(json!({ "method": "turn/started", "params": { "turn": { "id": "2" } } }));
+        assert!(!r.told.try_iter().any(|(_, e)| matches!(e, Event::TurnEnd { .. })), "for the user it is one turn");
+        say(run(1, json!({})));
+        let asks = r.last();
+        assert!(asks.can_session && !asks.can_thread, "what Codex asks in Auto is asked");
+        say(json!({ "id": 2, "method": "mcpServer/elicitation/request", "params": { "serverName": "agentarea_secrets", "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_name": "http_request" } } }));
+        assert_eq!(r.last().server.as_deref(), Some("agentarea_secrets"));
+        say(json!({ "method": "turn/completed", "params": { "turn": { "id": "2", "status": "completed" } } }));
+        let ends: Vec<_> = r.told.try_iter().filter(|(_, e)| matches!(e, Event::TurnEnd { error: None, interrupted: false })).collect();
+        assert_eq!(ends.len(), 1);
+    }
+
+    #[test]
+    fn stopped_right_after_it_was_allowed_codex_stops() {
+        let r = Runners::silent();
+        let p = r.cat("t", Kind::Codex, outside());
+        {
+            let mut st = p.state.lock().unwrap();
+            (st.thread_id, st.turn_id, st.busy) = (Some("T".into()), Some("1".into()), true);
+        }
+        r.runners.on_codex_line(&p, &asks(json!(0), "touch a"));
+        r.runners.answer("t", &r.last().id, Decision::AllowThread).unwrap();
+        p.state.lock().unwrap().interrupted = true;
+        r.runners.on_codex_line(&p, &json!({ "method": "turn/completed", "params": { "turn": { "id": "1", "status": "interrupted" } } }).to_string());
+        assert!(r.told.try_iter().any(|(_, e)| matches!(e, Event::TurnEnd { interrupted: true, .. })));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(r.answers("t", 2).len(), 2, "no new turn");
     }
 
     #[test]
