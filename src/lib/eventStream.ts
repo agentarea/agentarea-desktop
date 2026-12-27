@@ -10,6 +10,7 @@ import { getEventBody, listSourceSites, pageEvents, pageMyEvents, workspacePath,
 import { config } from './config';
 import { clean } from './clean';
 import { BODY_PATIENCE, describe, useEvents } from './events';
+import { failedAgain, isDenied, WORKS, type Failing } from './failing';
 import { inTime } from './inTime';
 import { lastKnown, remember } from './lastKnown';
 import { quoted, QUOTED_NOTE } from './quoted';
@@ -48,14 +49,12 @@ const ALL: Filter = { of: null, stream: null, in: null, kind: null, text: '', pl
 export type Scope = string;
 
 /** What one workspace has for one question. */
-export interface Part {
+export interface Part extends Failing {
   /** newest first */
   events: Placed[];
   /** where older ones go on; null: that is all */
   older: number | null;
   loaded: boolean;
-  error: string | null;
-  fails: number;
   /** not asked again before */
   notBefore: number;
   /** when it was last asked for */
@@ -64,7 +63,7 @@ export interface Part {
   top?: number;
   edge?: number;
 }
-const BLANK: Part = { events: [], older: null, loaded: false, error: null, fails: 0, notBefore: 0, readAt: 0 };
+const BLANK: Part = { events: [], older: null, loaded: false, ...WORKS, notBefore: 0, readAt: 0 };
 
 /** What is each page's own. */
 export interface Page {
@@ -166,8 +165,6 @@ const has = (of: string) => !mineNow || mineNow.has(of);
 const readPage = (...args: Parameters<typeof pageEvents>) => inTime(pageEvents(...args));
 
 const words = (e: unknown) => (e instanceof Error ? e.message : String(e));
-/** Refused, and asking again won't help. The text itself is technical: for a tooltip only. */
-export const isDenied = (error: string | null | undefined) => !!error && /\((403|404)\)$/.test(error);
 
 export const useEventStream = create<EventStream>((set, get) => {
   const patch = (key: string, part: Partial<Part>) => set((s) => ({ parts: { ...s.parts, [key]: { ...BLANK, ...s.parts[key], ...part } } }));
@@ -194,7 +191,7 @@ export const useEventStream = create<EventStream>((set, get) => {
 
   const failed = (of: string, filter: Filter, error: string, readAt: number) => {
     const key = partKey(of, filter);
-    const fails = (get().parts[key]?.fails ?? 0) + 1;
+    const failing = failedAgain(get().parts[key], error);
     // What was known before isn't theirs to see any more.
     // A stream that isn't found is only gone itself; the others may still be read.
     if (isDenied(error) && !(filter.stream && error.endsWith('(404)'))) {
@@ -203,7 +200,7 @@ export const useEventStream = create<EventStream>((set, get) => {
       others.forEach(letGo);
       if (others.length) set((s) => ({ parts: Object.fromEntries(Object.entries(s.parts).filter(([k]) => !others.includes(k))) }));
     }
-    patch(key, { error, fails, ...(isDenied(error) && { events: [], loaded: false, older: null }), readAt, notBefore: Date.now() + Math.min(SLOWEST, TICK * 2 ** fails) });
+    patch(key, { ...failing, ...(isDenied(error) && { events: [], loaded: false, older: null }), readAt, notBefore: Date.now() + Math.min(SLOWEST, TICK * 2 ** failing.fails) });
   };
   /** Kept for the next start: without the text its sender wrote under the title. */
   const keepRecent = (of: string, events: Placed[]) => remember(RECENT, of, events.slice(0, KEEP).map(({ of: _of, at: _at, batch: _batch, text: _text, ...e }) => e));
@@ -252,7 +249,7 @@ export const useEventStream = create<EventStream>((set, get) => {
         // Too much came in to join both ends: go on from the new one, so nothing is missing unseen.
         const joined = part.loaded && (page.older === null || last() <= (part.top ?? 0));
         const events = joined ? [...news, ...now].sort((a, b) => b.sequence - a.sequence) : news;
-        patch(key, { loaded: true, error: null, fails: 0, notBefore: 0, readAt, events, top: Math.max(part.top ?? 0, got[0]?.event.sequence ?? 0), ...(!joined && { older: page.older, edge }) });
+        patch(key, { loaded: true, ...WORKS, notBefore: 0, readAt, events, top: Math.max(part.top ?? 0, got[0]?.event.sequence ?? 0), ...(!joined && { older: page.older, edge }) });
         if (key === of && (news.length || !part.loaded)) keepRecent(of, events);
       }
     } catch (e) {
@@ -278,7 +275,7 @@ export const useEventStream = create<EventStream>((set, get) => {
         const key = partKey(of, filter);
         const why = page.missing.get(of);
         if (why) {
-          patch(key, { error: why });
+          patch(key, { error: why, stuck: true });
           continue;
         }
         const now = get().parts[key].events;
@@ -287,10 +284,10 @@ export const useEventStream = create<EventStream>((set, get) => {
         learn(of, more);
         // One that was read further back already stays there.
         const further = page.older === null || page.older < older!;
-        patch(key, { events: [...now, ...more].sort((a, b) => b.sequence - a.sequence), error: null, ...(further && { older: page.older, edge }) });
+        patch(key, { events: [...now, ...more].sort((a, b) => b.sequence - a.sequence), ...WORKS, ...(further && { older: page.older, edge }) });
       }
     } catch (e) {
-      for (const [of] of still()) patch(partKey(of, filter), { error: words(e) });
+      for (const [of] of still()) patch(partKey(of, filter), { error: words(e), stuck: true });
     }
     return true;
   };
@@ -323,7 +320,7 @@ export const useEventStream = create<EventStream>((set, get) => {
       const reached = !newest || page.older === null || got.some((e) => e.sequence <= newest);
       // Too much came in to join both ends: go on from the new one, so nothing is missing unseen.
       const events = reached ? [...news, ...now].sort((a, b) => b.sequence - a.sequence) : news;
-      patch(key, { loaded: true, error: null, fails: 0, notBefore: 0, readAt, events, ...((!part.loaded || !reached) && { older: page.older }) });
+      patch(key, { loaded: true, ...WORKS, notBefore: 0, readAt, events, ...((!part.loaded || !reached) && { older: page.older }) });
       if (key === of && (news.length || !part.loaded)) keepRecent(of, events);
     } catch (e) {
       if (mine()) failed(of, filter, words(e), readAt);
@@ -419,9 +416,9 @@ export const useEventStream = create<EventStream>((set, get) => {
             const have = new Set(now.map((e) => e.id));
             const more = placed(of, page.events.filter((e) => !have.has(e.id)), 0);
             learn(of, more);
-            patch(key, { events: [...now, ...more], older: page.older, error: null });
+            patch(key, { events: [...now, ...more], older: page.older, ...WORKS });
           } catch (e) {
-            if (mine()) patch(key, { error: words(e) });
+            if (mine()) patch(key, { error: words(e), stuck: true });
           } finally {
             reading.delete(id);
           }

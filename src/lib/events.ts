@@ -9,6 +9,7 @@ import { create } from 'zustand';
 import type { Session } from '../data';
 import { config } from './config';
 import { clean } from './clean';
+import { failedAgain, WORKS, type Failing } from './failing';
 import { inTime } from './inTime';
 import { onAccountChange, sameAccount } from './account';
 import { lastKnown, remember } from './lastKnown';
@@ -129,7 +130,7 @@ function load(workspace: string): Saved {
 }
 
 /** One workspace's events. */
-export interface Feed extends Saved {
+export interface Feed extends Saved, Failing {
   /** read at least once: what comes later is news */
   loaded: boolean;
   streams: StreamInfo[];
@@ -142,7 +143,6 @@ export interface Feed extends Saved {
   bodies: Record<string, unknown>;
   /** there were more events than are read: something older may be missing */
   truncated: boolean;
-  error: string | null;
 }
 
 interface Events {
@@ -191,7 +191,7 @@ export const useEvents = create<Events>((set, get) => {
     set((s) => ({ feeds: { ...s.feeds, [workspace]: { ...s.feeds[workspace], ...part } } }));
   const feed = (workspace: string): Feed => {
     if (!get().feeds[workspace])
-      change(workspace, { ...load(workspace), loaded: false, streams: knownStreams(workspace), listed: false, incidents: [], newest: Infinity, bodies: {}, truncated: false, error: null });
+      change(workspace, { ...load(workspace), loaded: false, streams: knownStreams(workspace), listed: false, incidents: [], newest: Infinity, bodies: {}, truncated: false, ...WORKS });
     return get().feeds[workspace];
   };
   const save = (workspace: string, part: Partial<Saved>) => {
@@ -264,10 +264,10 @@ export const useEvents = create<Events>((set, get) => {
         hidden: Object.fromEntries(Object.entries(hidden).filter(([k, at]) => !over(k, at))),
         threads: Object.fromEntries(Object.entries(threads).filter(([k, t]) => !over(k, t.at))),
       };
-      change(workspace, { loaded: true, incidents, newest: events[0]?.sequence ?? 0, bodies, truncated: lists.some((l) => l.more), error: null });
+      change(workspace, { loaded: true, incidents, newest: events[0]?.sequence ?? 0, bodies, truncated: lists.some((l) => l.more), ...WORKS });
       if (Object.keys(keep.hidden).length < Object.keys(hidden).length || Object.keys(keep.threads).length < Object.keys(threads).length) save(workspace, keep);
     } catch (e) {
-      if (loading.get(workspace) === mine) change(workspace, { error: e instanceof Error ? e.message : String(e) });
+      if (loading.get(workspace) === mine) change(workspace, failedAgain(feed(workspace), e instanceof Error ? e.message : String(e)));
     } finally {
       if (loading.get(workspace) === mine) loading.delete(workspace);
     }
@@ -293,7 +293,7 @@ export const useEvents = create<Events>((set, get) => {
         const was = feed(w);
         const error = got.missing.get(w) ?? null;
         if (error) {
-          next[w] = { ...was, error };
+          next[w] = { ...was, ...failedAgain(was, error) };
           continue;
         }
         const { follow } = was;
@@ -309,13 +309,13 @@ export const useEvents = create<Events>((set, get) => {
         const kept = <T,>(all: Record<string, T>) => (Object.keys(all).some(over) ? Object.fromEntries(Object.entries(all).filter(([k]) => !over(k))) : all);
         const hidden = kept(was.hidden);
         const threads = kept(was.threads);
-        next[w] = { ...was, hidden, threads, loaded: true, incidents, newest: Math.max(top, Number.isFinite(was.newest) ? was.newest : 0), bodies: {}, truncated: got.truncated, error: null };
+        next[w] = { ...was, hidden, threads, loaded: true, incidents, newest: Math.max(top, Number.isFinite(was.newest) ? was.newest : 0), bodies: {}, truncated: got.truncated, ...WORKS };
         if (hidden !== was.hidden || threads !== was.threads) store(w, next[w]);
       }
       set((s) => ({ feeds: { ...s.feeds, ...next } }));
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      const failed = Object.fromEntries(still().map((w) => [w, { ...feed(w), error }]));
+      const failed = Object.fromEntries(still().map((w) => [w, { ...feed(w), ...failedAgain(feed(w), error) }]));
       set((s) => ({ feeds: { ...s.feeds, ...failed } }));
     } finally {
       for (const w of still()) loading.delete(w);
@@ -352,7 +352,7 @@ export const useEvents = create<Events>((set, get) => {
         const streams = await inTime(listStreams(workspacePath(workspace)));
         if (same()) haveStreams(workspace, streams);
       } catch (e) {
-        if (same()) change(workspace, { error: e instanceof Error ? e.message : String(e) });
+        if (same()) change(workspace, failedAgain(feed(workspace), e instanceof Error ? e.message : String(e)));
       }
     },
     setFollow: (workspace, streamId, on) => {

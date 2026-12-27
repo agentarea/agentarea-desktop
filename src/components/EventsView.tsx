@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
-import { ArrowUp, Bell, BellOff, Check, ChevronDown, ChevronRight, Columns3, LoaderCircle, Pause, Play, Radio, Search, X } from 'lucide-react';
+import { ArrowUp, Bell, BellOff, Check, ChevronDown, ChevronRight, Columns3, LoaderCircle, Pause, Play, Radio, Search, TriangleAlert, X } from 'lucide-react';
 import { Popover } from 'radix-ui';
 import { create } from 'zustand';
 import { EventDetail, EventMark } from '@/components/EventCard';
@@ -19,8 +19,9 @@ import { webAppUrl } from '@/lib/config';
 import { alertState, fullTime, isSent, kindName, kindOption, moreText, nameOf, readCard, shortName } from '@/lib/eventCard';
 import { followed, knownStreams, useEvents } from '@/lib/events';
 import {
-  bursts, commandText, forText, GONE, isDenied, keepEvent, knownEvent, lineOf, listed, loadBodies, loadSites, pack, pageOf, readForText, senderName, TICK, useEventStream, type Placed,
+  bursts, commandText, forText, GONE, keepEvent, knownEvent, lineOf, listed, loadBodies, loadSites, pack, pageOf, readForText, senderName, TICK, useEventStream, type Placed,
 } from '@/lib/eventStream';
+import { isDenied } from '@/lib/failing';
 import { goTo, goUp, stayAt, useHistory } from '@/lib/history';
 import type { InboxSelection } from '@/lib/inbox';
 import { EVENT_KEYS } from '@/lib/inboxKeys';
@@ -510,9 +511,13 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
       onChange={() => (allOn || ticked.length ? setTicked([]) : everything())}
     />
   );
+  const again = (of: string[]) => {
+    void tick(of, true);
+    void useEvents.getState().refresh(of);
+  };
   const troubles = noAccess || !connected ? [] : [
-    ...failed.map(([of, p]) => ({ of, what: 'events', error: p.error! })),
-    ...Object.entries(feeds).flatMap(([of, f]) => ((!scope || of === scope) && f.error && !parts[of]?.error ? [{ of, what: 'alerts', error: f.error }] : [])),
+    ...failed.flatMap(([of, p]) => (p.stuck ? [{ of, what: 'events', error: p.error! }] : [])),
+    ...Object.entries(feeds).flatMap(([of, f]) => ((!scope || of === scope) && f.stuck && !parts[of]?.stuck ? [{ of, what: 'alerts', error: f.error! }] : [])),
   ];
 
   return (
@@ -527,6 +532,7 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
           box.current?.scrollTo(0, 0);
         }}
       >
+        <Troubles all={troubles} name={names.workspace} onAgain={again} />
         <span className="truncate tabular-nums">
           {ticked.length ? `${plural(ticked.length, 'event')} selected${elsewhere ? `, ${elsewhere.toLocaleString('en-US')} not in this list` : ''}` : filter.text.trim() ? `${events.length.toLocaleString('en-US')} ${events.length === 1 ? 'match' : 'matches'} in ${loaded.toLocaleString('en-US')} loaded` : `${plural(events.length, 'event')} loaded`}
         </span>
@@ -546,18 +552,6 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
           Not connected. These are the events loaded before.
         </p>
       )}
-      {troubles.map(({ of, what, error }) => (
-        <p key={of} role="status" className="flex shrink-0 gap-1.5 border-b border-border px-4 py-1.5 text-caption text-muted-foreground">
-          <span className="min-w-0 truncate" title={error}>
-            <span className="text-status-danger">{names.workspace(of) || 'Events'}</span>: {isDenied(error) ? `you don’t have access to its ${what}` : `couldn’t load ${what}`}
-          </span>
-          {!isDenied(error) && (
-            <button type="button" className="shrink-0 text-link underline-offset-2 hover:underline" onClick={() => (void tick([of], true), void useEvents.getState().refresh(of))}>
-              Try again
-            </button>
-          )}
-        </p>
-      ))}
       {error && <p role="alert" title={`${error.text}\n${error.detail}`} className="shrink-0 truncate border-b border-border px-4 py-1.5 text-caption text-status-danger">{error.text}</p>}
       <div
         ref={box}
@@ -649,6 +643,13 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
                 )}
               </Empty>
             )}
+            {!all.length && failed.length > 0 && (
+              <Empty title="Couldn’t load events">
+                <Button size="xs" variant="outline" className="mt-3" onClick={() => again(failed.map(([of]) => of))}>
+                  Try again
+                </Button>
+              </Empty>
+            )}
             {more && connected && (
               <div className="flex flex-col items-center gap-1 px-4 py-2 text-center text-caption text-muted-foreground">
                 {lines.length > 0 && filter.text.trim() && <p>Searched only the {loaded.toLocaleString('en-US')} loaded events. Older ones may match too.</p>}
@@ -661,6 +662,42 @@ export function EventsTable({ selected, covered, narrow, alerts: allAlerts }: { 
         )}
       </div>
     </div>
+  );
+}
+
+interface Trouble {
+  of: string;
+  what: string;
+  error: string;
+}
+/** What keeps failing, in the toolbar: a line of its own would push the table down and up again. */
+function Troubles({ all, name, onAgain }: { all: Trouble[]; name: (of: string) => string; onAgain: (of: string[]) => void }) {
+  if (!all.length) return null;
+  const denied = all.every((t) => isDenied(t.error));
+  const which = all.length === 1 ? name(all[0].of) || 'events' : `${all.length} workspaces`;
+  const retry = all.filter((t) => !isDenied(t.error));
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button size="xs" variant="ghost" className="min-w-0 shrink text-muted-foreground" data-troubles>
+          <TriangleAlert className="text-status-attention" />
+          <span className="truncate">{denied ? `No access to ${which}` : `Couldn’t update ${which}`}</span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-80 w-72 overflow-y-auto">
+        {all.map(({ of, what, error }) => (
+          <p key={of} title={error} className="px-2 py-1 text-caption text-muted-foreground">
+            <span className="text-foreground">{name(of) || 'Events'}</span>: {isDenied(error) ? `you don’t have access to its ${what}` : `couldn’t load ${what}`}
+          </p>
+        ))}
+        {retry.length > 0 && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => onAgain(retry.map((t) => t.of))}>Try again</DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
