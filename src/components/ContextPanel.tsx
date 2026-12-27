@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
+  Check as CheckIcon,
   ChevronDown,
   Cloud,
   Code2,
@@ -9,6 +10,7 @@ import {
   FolderOpen,
   Laptop,
   Library,
+  Minus,
   Paperclip,
   PanelRight,
   Pencil,
@@ -22,11 +24,12 @@ import {
 import { create } from 'zustand';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store';
-import { apiRequest } from '@/lib/api';
+import { apiRequest, listMcpInstanceTools } from '@/lib/api';
+import { offCount, useToolsOff } from '@/lib/toolsOff';
 import { usePlugins } from '@/lib/plugins';
 import { pluginSection, useSidebarLayout } from '@/lib/sidebarLayout';
 import { RUNNER_LABEL } from '@/assets/icons';
-import type { Message, Session } from '@/data';
+import { isRemote, type Message, type Session } from '@/data';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -39,6 +42,7 @@ import { basename } from './format';
 import { FileChip } from './FileChip';
 import { FolderChip } from './Composer';
 import { EntityIcon } from './EntityIcon';
+import { MACHINE_CLI, MachineSection } from './MachineDialog';
 import { PluginFrame } from './PluginFrame';
 
 /* ── Context panel: everything a thread's agent works with, on the right ── */
@@ -96,7 +100,8 @@ async function fetchAgent(id: string): Promise<AgentDetail> {
   if (!res.ok) throw new Error(`GET /v1/agents/${id} failed (${res.status})`);
   const a = await res.json();
   const tools: AgentTool[] = (Array.isArray(a.tools) ? a.tools : []).map((t: any) => ({
-    type: String(t.type ?? 'code'),
+    // The API has one kind of tool for a connection; the panel calls them all `mcp`.
+    type: t.type === 'connection' ? 'mcp' : String(t.type ?? 'code'),
     name: String(t.name ?? ''),
     allowed: (t.settings?.allowed_tools ?? []).map((x: any) => (typeof x === 'string' ? x : x?.tool_name)).filter(Boolean),
     description: t.settings?.description_override ?? undefined,
@@ -116,8 +121,8 @@ export async function patchAgentMember(agentId: string, kind: 'mcp' | 'skill', i
     kind === 'mcp'
       ? {
           tools: add
-            ? [...cur.raw, { type: 'mcp', name: id, settings: { allowed_tools: null } }]
-            : cur.raw.filter((t: any) => !(t?.type === 'mcp' && t?.name === id)),
+            ? [...cur.raw, { type: 'connection', name: id, settings: { allowed_tools: null } }]
+            : cur.raw.filter((t: any) => !(t?.type === 'connection' && t?.name === id)),
         }
       : { skill_ids: add ? [...cur.skills.map((x) => x.id), id] : cur.skills.map((x) => x.id).filter((x) => x !== id) };
   const res = await apiRequest(`/v1/agents/${encodeURIComponent(agentId)}`, {
@@ -471,6 +476,463 @@ function ToolsSection({ session }: { session: Session }) {
   );
 }
 
+/* ── what a local runner sees: skills, subagents, MCP servers + tools, built-ins ── */
+
+interface Named {
+  name: string;
+  description?: string | null;
+}
+interface Capabilities {
+  runner: 'claude' | 'codex';
+  skills: Named[];
+  agents: Named[];
+  mcpServers: { name: string; status: string; tools: Named[] }[];
+  builtins: string[];
+  /** 'live' = from the thread's last start (Claude's init); 'probe' = asked the CLI directly */
+  source: 'live' | 'probe';
+  model?: string;
+}
+
+const probes = new Map<string, Promise<Omit<Capabilities, 'source'>>>();
+function probe(runner: string, cwd: string | null, fresh = false) {
+  const key = `${runner}|${cwd ?? ''}`;
+  if (fresh) probes.delete(key);
+  if (!probes.has(key))
+    probes.set(
+      key,
+      import('@tauri-apps/api/core').then(({ invoke }) => invoke<Omit<Capabilities, 'source'>>('runner_capabilities', { runner, cwd })),
+    );
+  const p = probes.get(key)!;
+  p.catch(() => probes.delete(key));
+  return p;
+}
+
+/** Claude's `system/init` per thread, caught from the runner's output. */
+const liveInit = create<{ byId: Record<string, any> }>(() => ({ byId: {} }));
+let listening = false;
+function listenForInit() {
+  if (listening) return;
+  listening = true;
+  void import('@tauri-apps/api/event')
+    .then(({ listen }) =>
+      listen<{ session_id: string; line: string }>('agent-line', (e) => {
+        const { session_id, line } = e.payload;
+        if (!line.includes('"subtype":"init"')) return;
+        try {
+          const ev = JSON.parse(line);
+          if (ev.type === 'system' && ev.subtype === 'init') liveInit.setState((s) => ({ byId: { ...s.byId, [session_id]: ev } }));
+        } catch {
+          /* not JSON */
+        }
+      }),
+    )
+    .catch(() => {
+      listening = false;
+    });
+}
+
+/** `mcp__<server>__<tool>`: server names are sanitised the way Claude Code does. */
+const mcpPrefix = (server: string) => `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, '_')}__`;
+
+function fromInit(ev: any, probed: Omit<Capabilities, 'source'> | null): Capabilities {
+  const tools: string[] = Array.isArray(ev.tools) ? ev.tools : [];
+  const desc = (list: Named[] | undefined) => new Map((list ?? []).map((x) => [x.name, x.description]));
+  const skillDesc = desc(probed?.skills);
+  const agentDesc = desc(probed?.agents);
+  return {
+    runner: 'claude',
+    source: 'live',
+    model: ev.model,
+    builtins: tools.filter((t) => !t.startsWith('mcp__')),
+    mcpServers: (ev.mcp_servers ?? []).map((s: any) => ({
+      name: String(s.name),
+      status: String(s.status ?? ''),
+      tools: tools.filter((t) => t.startsWith(mcpPrefix(String(s.name)))).map((t) => ({ name: t.slice(mcpPrefix(String(s.name)).length) })),
+    })),
+    skills: (ev.skills ?? []).map((n: string) => ({ name: n, description: skillDesc.get(n) })),
+    agents: (ev.agents ?? []).map((n: string) => ({ name: n, description: agentDesc.get(n) })),
+  };
+}
+
+/** What the thread's runner sees: Claude's last init if it ran, else a probe of the CLI in the thread's folder. */
+function useCapabilities(session: Session) {
+  const local = session.runner === 'claude' || session.runner === 'codex';
+  const live = liveInit((s) => s.byId[session.id]);
+  const [dir, setDir] = useState<string | null>(session.cwd ?? null);
+  const [state, setState] = useState<{ probed: Omit<Capabilities, 'source'> | null; error: string | null; loading: boolean }>({
+    probed: null,
+    error: null,
+    loading: false,
+  });
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => listenForInit(), []);
+  useEffect(() => {
+    if (session.cwd) return setDir(session.cwd);
+    let live = true;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<string>('session_dir', { sessionId: session.id }))
+      .then((d) => live && setDir(d))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [session.id, session.cwd]);
+  useEffect(() => {
+    if (!local || !dir) return;
+    let alive = true;
+    setState((s) => ({ ...s, loading: true, error: null }));
+    probe(session.runner, dir, nonce > 0)
+      .then((probed) => alive && setState({ probed, error: null, loading: false }))
+      .catch((e) => alive && setState({ probed: null, error: String(e), loading: false }));
+    return () => {
+      alive = false;
+    };
+  }, [local, session.runner, dir, nonce]);
+  const caps: Capabilities | null =
+    session.runner === 'claude' && live ? fromInit(live, state.probed) : state.probed ? { ...state.probed, source: 'probe' } : null;
+  return { caps, dir, loading: state.loading, error: state.error, refresh: () => setNonce((n) => n + 1) };
+}
+
+const STATUS_DOT: Record<string, string> = {
+  connected: 'bg-status-success',
+  pending: 'bg-amber-500',
+  'needs-auth': 'bg-amber-500',
+  failed: 'bg-destructive',
+  app: 'bg-chart-2',
+};
+
+/** Codex built-ins that can't be switched off. */
+const LOCKED: Record<string, string[]> = { claude: [], codex: ['shell', 'apply_patch'] };
+
+/** A checkbox: on, off, or mixed (some of a group). */
+function Check({ state, onChange, disabled, label }: { state: boolean | 'mixed'; onChange: (on: boolean) => void; disabled?: boolean; label: string }) {
+  return (
+    <button
+      role="checkbox"
+      aria-checked={state === 'mixed' ? 'mixed' : state}
+      aria-label={label}
+      title={disabled ? 'Always on' : undefined}
+      disabled={disabled}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange(state !== true);
+      }}
+      className={cn(
+        'flex size-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors',
+        state ? 'border-foreground bg-foreground text-background' : 'border-muted-foreground/50 hover:border-foreground',
+        disabled && 'opacity-40',
+      )}
+    >
+      {state === 'mixed' ? <Minus className="size-2.5" strokeWidth={3} /> : state ? <CheckIcon className="size-2.5" strokeWidth={3} /> : null}
+    </button>
+  );
+}
+
+const groupState = (on: number, total: number): boolean | 'mixed' => (on === total ? true : on === 0 ? false : 'mixed');
+
+/** A section of the list; its checkbox switches every (shown) item in it. */
+function Group({
+  title,
+  on,
+  total,
+  onAll,
+  children,
+  open: initial = false,
+}: {
+  title: string;
+  on?: number;
+  total: number;
+  onAll?: (on: boolean) => void;
+  children: React.ReactNode;
+  open?: boolean;
+}) {
+  const [open, setOpen] = useState(initial);
+  useEffect(() => {
+    if (initial) setOpen(true);
+  }, [initial]);
+  return (
+    <section className="border-b border-border">
+      <div className="flex items-center gap-2 pr-4 pl-4 hover:text-foreground">
+        <button onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 py-2.5 text-left text-[11px] font-semibold tracking-wide text-muted-foreground uppercase hover:text-foreground">
+          <ChevronDown className={cn('size-3 transition-transform', !open && '-rotate-90')} />
+          {title}
+          <span className="font-normal text-muted-foreground-subtle tabular-nums">{on === undefined || on === total ? total : `${on}/${total}`}</span>
+        </button>
+        {onAll && total > 0 && <Check state={groupState(on ?? total, total)} onChange={onAll} label={`All ${title.toLowerCase()}`} />}
+      </div>
+      {open && <div className="px-3 pb-2.5">{children}</div>}
+    </section>
+  );
+}
+
+function ToggleRow({ item, icon: Icon, on, locked, onChange }: { item: Named; icon: typeof Wrench; on: boolean; locked?: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1 text-[12.5px] hover:bg-accent" title={item.description ?? undefined}>
+      <Icon className={cn('mt-0.5 size-3.5 shrink-0 text-muted-foreground', !on && 'opacity-40')} />
+      <div className={cn('min-w-0 flex-1', !on && 'opacity-60')}>
+        <div className={cn('truncate', !on && 'text-muted-foreground line-through decoration-muted-foreground/50')}>{item.name}</div>
+        {item.description && <div className="line-clamp-2 text-[11px] text-muted-foreground">{item.description}</div>}
+      </div>
+      <span className="mt-0.5">
+        <Check state={on} onChange={onChange} disabled={locked} label={item.name} />
+      </span>
+    </label>
+  );
+}
+
+function NamedRows({ items, icon: Icon }: { items: Named[]; icon: typeof Wrench }) {
+  if (!items.length) return <Empty>Nothing matches.</Empty>;
+  return (
+    <>
+      {items.map((x) => (
+        <div key={x.name} className="flex items-start gap-2 rounded-md px-2 py-1 text-[12.5px]" title={x.description ?? undefined}>
+          <Icon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <div className="min-w-0">
+            <div className="truncate">{x.name}</div>
+            {x.description && <div className="line-clamp-2 text-[11px] text-muted-foreground">{x.description}</div>}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+type Server = Capabilities['mcpServers'][number] & { note?: string };
+
+function ServerRow({ server, q, off, offTools, onServer, onTools }: {
+  server: Server;
+  q: string;
+  off: boolean;
+  offTools: string[];
+  onServer: (on: boolean) => void;
+  onTools: (names: string[], on: boolean) => void;
+}) {
+  const [open, setOpen] = useState(!!q);
+  const tools = server.tools.filter((t) => !q || t.name.toLowerCase().includes(q) || server.name.toLowerCase().includes(q));
+  useEffect(() => setOpen(!!q), [q]);
+  const onCount = server.tools.filter((t) => !offTools.includes(t.name)).length;
+  const state = off ? false : server.tools.length ? groupState(onCount, server.tools.length) : true;
+  return (
+    <div>
+      <div onClick={() => setOpen((v) => !v)} className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] hover:bg-accent" title={server.note}>
+        <span className={cn('size-1.5 shrink-0 rounded-full', off ? 'bg-muted-foreground/40' : (STATUS_DOT[server.status] ?? 'bg-muted-foreground'))} title={off ? 'off' : server.status} />
+        <span className={cn('min-w-0 shrink-0 truncate', off && 'text-muted-foreground line-through decoration-muted-foreground/50')}>{server.name}</span>
+        <span className="min-w-0 flex-1 truncate text-right text-[11px] text-muted-foreground tabular-nums">
+          {off ? 'off' : server.tools.length ? (onCount === server.tools.length ? `${onCount} tools` : `${onCount}/${server.tools.length} tools`) : (server.note ?? server.status)}
+        </span>
+        {server.tools.length > 0 && <ChevronDown className={cn('size-3 shrink-0 text-muted-foreground transition-transform', !open && '-rotate-90')} />}
+        <Check
+          state={state}
+          label={server.name}
+          onChange={(on) => {
+            // Mixed or off → everything on; all on → the whole server off.
+            if (on) {
+              onServer(true);
+              if (offTools.length) onTools(offTools, true);
+            } else onServer(false);
+          }}
+        />
+      </div>
+      {open && tools.length > 0 && (
+        <div className={cn('mb-1 ml-5 border-l border-border pl-1', off && 'pointer-events-none opacity-50')}>
+          {tools.map((t) => {
+            const on = !offTools.includes(t.name);
+            return (
+              <label key={t.name} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-0.5 text-[11.5px] hover:bg-accent" title={t.description ?? t.name}>
+                <span className={cn('min-w-0 flex-1 truncate', on ? 'text-foreground/80' : 'text-muted-foreground line-through decoration-muted-foreground/50')}>{t.name}</span>
+                <Check state={on} onChange={(v) => onTools([t.name], v)} label={t.name} />
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Instance name → the gateway's namespace (mcp_aggregator.py `_get_namespace`). */
+const gatewayNs = (name: string) => name.toLowerCase().replace(/[ -]/g, '_');
+
+const instanceTools = new Map<string, Promise<Named[]>>();
+/** Tools the thread's `agentarea` server will offer: its picked workspace MCPs', namespaced as the gateway does. */
+function useAgentareaTools(session: Session) {
+  const mcps = useAppStore((s) => s.mcps);
+  const signedIn = useAppStore((s) => s.auth.status === 'authenticated');
+  const [tools, setTools] = useState<Named[]>([]);
+  const picked = mcps.filter((m) => session.mcpIds.includes(m.id));
+  const key = picked.map((m) => `${m.id}:${m.name}`).join(',');
+  useEffect(() => {
+    if (!signedIn || !picked.length) return setTools([]);
+    let alive = true;
+    Promise.all(
+      picked.map((m) => {
+        if (!instanceTools.has(m.id))
+          instanceTools.set(
+            m.id,
+            listMcpInstanceTools(m.id)
+              .then((raw) =>
+                raw.flatMap((t: any) => (typeof t?.name === 'string' ? [{ name: `${gatewayNs(m.name)}__${t.name}`, description: t.description ?? null }] : [])),
+              )
+              .catch((e) => {
+                instanceTools.delete(m.id);
+                throw e;
+              }),
+          );
+        return instanceTools.get(m.id)!.catch(() => [] as Named[]);
+      }),
+    ).then((lists) => alive && setTools(lists.flat()));
+    return () => {
+      alive = false;
+    };
+  }, [signedIn, key]);
+  return tools;
+}
+
+/** `list` plus the names switched off that it no longer shows (so they can be switched back on). */
+const withOff = (list: Named[], off: string[]): Named[] => [...list, ...off.filter((n) => !list.some((x) => x.name === n)).map((name) => ({ name }))];
+
+/** Everything the thread's Claude Code / Codex can use, searchable; checkboxes switch things off for this thread. */
+function SessionTools({ session }: { session: Session }) {
+  const { caps, dir, loading, error, refresh } = useCapabilities(session);
+  const mcps = useAppStore((s) => s.mcps);
+  const signedIn = useAppStore((s) => s.auth.status === 'authenticated');
+  const off = useToolsOff((s) => s.byId[session.id]) ?? { skills: [], tools: [], servers: [], mcp: {} };
+  const setOff = useToolsOff((s) => s.set);
+  const setMcp = useToolsOff((s) => s.setMcp);
+  const reset = useToolsOff((s) => s.reset);
+  const gatewayTools = useAgentareaTools(session);
+  const tilde = useTilde();
+  const [q, setQ] = useState('');
+  const ql = q.trim().toLowerCase();
+  const match = (x: Named) => !ql || x.name.toLowerCase().includes(ql) || (x.description ?? '').toLowerCase().includes(ql);
+  const name = session.runner === 'codex' ? 'Codex' : 'Claude Code';
+  const picked = mcps.filter((m) => session.mcpIds.includes(m.id));
+  const locked = LOCKED[session.runner] ?? [];
+
+  // Servers: the live list (Claude, after a turn) or the app's own + what the CLI has configured.
+  const known: Server[] =
+    caps?.source === 'live'
+      ? caps.mcpServers.map((s) => (s.name === 'agentarea' && !s.tools.length ? { ...s, tools: gatewayTools } : s))
+      : [
+          ...(signedIn
+            ? [{ name: 'agentarea', status: 'app', tools: gatewayTools, note: picked.length ? picked.map((m) => m.name).join(', ') : 'no MCP picked' }]
+            : []),
+          { name: 'agentarea_data', status: 'app', tools: [], note: 'folders and workspace files' },
+          ...(caps?.mcpServers ?? []),
+        ];
+  const allServers: Server[] = [
+    ...known.map((s) => ({ ...s, tools: withOff(s.tools, off.mcp[s.name] ?? []) })),
+    ...[...new Set([...off.servers, ...Object.keys(off.mcp)])]
+      .filter((n) => !known.some((s) => s.name === n))
+      .map((n) => ({ name: n, status: 'off', tools: (off.mcp[n] ?? []).map((t) => ({ name: t })), note: 'not in the last start' })),
+  ];
+  const servers = allServers.filter((s) => !ql || s.name.toLowerCase().includes(ql) || s.tools.some((t) => t.name.toLowerCase().includes(ql)));
+  const builtins = withOff((caps?.builtins ?? []).map((n) => ({ name: n })), off.tools).filter(match);
+  const skills = withOff(caps?.skills ?? [], off.skills).filter(match);
+  const agents = (caps?.agents ?? []).filter(match);
+  const nOff = offCount(off);
+
+  const onIn = (list: Named[], offList: string[]) => list.filter((x) => !offList.includes(x.name)).length;
+  const toggleAll = (kind: 'skills' | 'tools', list: Named[]) => (on: boolean) =>
+    setOff(session.id, kind, list.map((x) => x.name).filter((n) => !locked.includes(n)), !on);
+  const serversOn = servers.filter((s) => !off.servers.includes(s.name)).length;
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek">
+      <div className="border-b border-border px-4 py-2.5">
+        <div className="flex items-center gap-2 text-[12px]">
+          <span className="font-medium">{name}</span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground" title={dir ?? ''}>
+            {dir ? `in ${tilde(dir)}` : ''}
+          </span>
+          <button onClick={refresh} disabled={loading} className="shrink-0 text-[11.5px] text-muted-foreground hover:text-foreground disabled:opacity-50">
+            {loading ? 'Checking…' : 'Refresh'}
+          </button>
+        </div>
+        <div className="mt-0.5 text-[11px] text-muted-foreground">
+          {caps?.source === 'live'
+            ? `As of this thread's last start${caps.model ? ` · ${caps.model}` : ''}`
+            : 'Asked the CLI with this thread’s settings · full list after the first message'}
+        </div>
+        {nOff > 0 ? (
+          <div className="mt-2 flex items-center gap-2 rounded-md bg-amber-500/10 px-2 py-1.5 text-[11.5px]">
+            <span className="min-w-0 flex-1">
+              <span className="font-medium">{nOff} off</span> <span className="text-muted-foreground">for this thread · from the next message</span>
+            </span>
+            <button onClick={() => reset(session.id)} className="shrink-0 font-medium text-muted-foreground hover:text-foreground">
+              Turn all on
+            </button>
+          </div>
+        ) : (
+          <div className="mt-1 text-[11px] text-muted-foreground">Untick to run this thread without a skill, tool or server.</div>
+        )}
+        <input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Filter tools, skills, servers…"
+          className="mt-2 h-7 w-full rounded-md border border-border bg-background px-2 text-[12px] outline-none focus:border-foreground/30"
+        />
+      </div>
+      {error && <div className="px-4 py-2 text-[12px] text-destructive">Couldn't ask {name}: {error}</div>}
+      {!caps && !error && <div className="px-4 py-3 text-[12px] text-muted-foreground">Asking {name} what it has…</div>}
+      {caps && (
+        <>
+          <Group
+            title="MCP servers"
+            on={serversOn}
+            total={servers.length}
+            onAll={(on) => setOff(session.id, 'servers', servers.map((s) => s.name), !on)}
+            open
+          >
+            {servers.map((s) => (
+              <ServerRow
+                key={s.name}
+                server={s}
+                q={ql}
+                off={off.servers.includes(s.name)}
+                offTools={off.mcp[s.name] ?? []}
+                onServer={(on) => setOff(session.id, 'servers', [s.name], !on)}
+                onTools={(names, on) => setMcp(session.id, s.name, names, !on)}
+              />
+            ))}
+            {!servers.length && <Empty>{ql ? 'Nothing matches.' : 'No MCP servers.'}</Empty>}
+          </Group>
+          <Group title="Skills" on={onIn(skills, off.skills)} total={skills.length} onAll={toggleAll('skills', skills)} open={!!ql}>
+            {skills.length ? (
+              skills.map((x) => (
+                <ToggleRow key={x.name} item={x} icon={Sparkles} on={!off.skills.includes(x.name)} onChange={(on) => setOff(session.id, 'skills', [x.name], !on)} />
+              ))
+            ) : (
+              <Empty>{ql ? 'Nothing matches.' : 'No skills.'}</Empty>
+            )}
+          </Group>
+          <Group title="Built-in tools" on={onIn(builtins, off.tools)} total={builtins.length} onAll={toggleAll('tools', builtins)} open={!!ql}>
+            {builtins.length ? (
+              builtins.map((x) => (
+                <ToggleRow
+                  key={x.name}
+                  item={x}
+                  icon={Wrench}
+                  on={!off.tools.includes(x.name)}
+                  locked={locked.includes(x.name)}
+                  onChange={(on) => setOff(session.id, 'tools', [x.name], !on)}
+                />
+              ))
+            ) : (
+              <Empty>{ql ? 'Nothing matches.' : 'None.'}</Empty>
+            )}
+          </Group>
+          {caps.agents.length > 0 && (
+            <Group title="Subagents" total={agents.length} open={!!ql}>
+              <NamedRows items={agents} icon={Bot} />
+            </Group>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 const CONTEXT_PLUGIN = 'llm-wiki';
 const TAB_KEY = 'aa.contextPanel.tab';
 const MOVED_KEY = 'aa.contextPanel.treeMoved';
@@ -539,14 +1001,16 @@ export function ContextPanel({ session, className, onClose }: { session: Session
   const files = useMemo(() => threadFiles(session.messages), [session.messages]);
   // The Context plugin's file tree (its sidebar page) is the panel's Files tab.
   const tree = plugins.find((p) => p.id === CONTEXT_PLUGIN && p.enabled && p.sidebar);
-  const [tab, setTab] = useState<'files' | 'agent'>(() => {
+  type Tab = 'files' | 'agent' | 'tools';
+  const [tab, setTab] = useState<Tab>(() => {
     try {
-      return localStorage.getItem(TAB_KEY) === 'files' ? 'files' : 'agent';
+      const t = localStorage.getItem(TAB_KEY);
+      return t === 'files' || t === 'tools' ? t : 'agent';
     } catch {
       return 'agent';
     }
   });
-  const pick = (t: 'files' | 'agent') => {
+  const pick = (t: Tab) => {
     setTab(t);
     try {
       localStorage.setItem(TAB_KEY, t);
@@ -555,6 +1019,8 @@ export function ContextPanel({ session, className, onClose }: { session: Session
     }
   };
   const showFiles = tab === 'files' && !!tree;
+  const showTools = tab === 'tools' && !cloud;
+  const offN = offCount(useToolsOff((s) => s.byId[session.id]));
   // The tree moved here from the left sidebar: take it out of there once (the Apps screen brings it back).
   useEffect(() => {
     if (!tree) return;
@@ -578,11 +1044,21 @@ export function ContextPanel({ session, className, onClose }: { session: Session
             Files
           </TabButton>
         )}
-        <TabButton on={!showFiles} onClick={() => pick('agent')}>
+        <TabButton on={!showFiles && !showTools} onClick={() => pick('agent')}>
           Agent
         </TabButton>
+        {!cloud && (
+          <TabButton on={showTools} onClick={() => pick('tools')}>
+            Tools
+            {offN > 0 && <span className="ml-1 rounded-full bg-amber-500/15 px-1.5 text-[10.5px] text-amber-700 tabular-nums dark:text-amber-400">{offN} off</span>}
+          </TabButton>
+        )}
         <span className="ml-1 truncate text-[11.5px] text-muted-foreground">
-          {cloud ? `Cloud · ${session.agent?.name ?? 'agent'}` : `Local · ${RUNNER_LABEL[session.runner]}`}
+          {session.machine
+            ? `This Mac · ${MACHINE_CLI[session.machine.cli]}`
+            : cloud
+              ? `Cloud · ${session.agent?.name ?? 'agent'}`
+              : RUNNER_LABEL[session.runner]}
         </span>
         <span className="flex-1" />
         <button onClick={close} aria-label="Close context" className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
@@ -590,10 +1066,17 @@ export function ContextPanel({ session, className, onClose }: { session: Session
         </button>
       </div>
       {showFiles && tree && <PluginFrame plugin={tree} page={tree.sidebar ?? undefined} className="min-h-0 w-full flex-1 border-0 bg-background" />}
-      <div className={cn('min-h-0 flex-1 overflow-y-auto scrollbar-sleek', showFiles && 'hidden')}>
-        <ToolsSection session={session} />
+      {showTools && <SessionTools session={session} />}
+      <div className={cn('min-h-0 flex-1 overflow-y-auto scrollbar-sleek', (showFiles || showTools) && 'hidden')}>
+        {session.machine ? (
+          <Section title="Runs through AgentArea">
+            <MachineSection />
+          </Section>
+        ) : (
+          <ToolsSection session={session} />
+        )}
 
-        {!cloud && (
+        {!isRemote(session) && (
           <Section title="Folder">
             <div className="flex items-center gap-2 px-2 py-1">
               <FolderChip session={session} />
@@ -646,7 +1129,7 @@ export function ContextPanel({ session, className, onClose }: { session: Session
               </div>
             ))
           ) : (
-            <Empty>{cloud ? 'Cloud threads take no attachments.' : 'Drop files on the thread to attach them to the next message.'}</Empty>
+            <Empty>{cloud ? `${session.machine ? 'Threads run through AgentArea' : 'Cloud threads'} take no attachments.` : 'Drop files on the thread to attach them to the next message.'}</Empty>
           )}
         </Section>
 

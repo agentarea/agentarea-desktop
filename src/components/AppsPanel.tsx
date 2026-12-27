@@ -280,6 +280,7 @@ export function AppsPanel({ connected }: AppsPanelProps) {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [pluginError, setPluginError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const workspaceId = useAppStore((s) => s.workspaceId);
   const connecting = useAppStore((s) => s.connection === 'connecting');
   const mcps = useAppStore((s) => s.mcps);
   const detail = useAppsScreen((s) => s.detail);
@@ -304,7 +305,8 @@ export function AppsPanel({ connected }: AppsPanelProps) {
     } finally {
       setCloudLoading(false);
     }
-  }, [connected]);
+    // The list is the active workspace's; switching reloads it.
+  }, [connected, workspaceId]);
 
   // Agents write plugin folders while the app runs, so the list is re-read here.
   const loadPlugins = useCallback(async () => {

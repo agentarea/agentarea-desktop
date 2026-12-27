@@ -39,6 +39,7 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
   --color-sidebar: var(--sidebar);
+  --color-rail: var(--rail);
   --color-drop: var(--drop);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-worktree-sidebar: var(--worktree-sidebar);
@@ -148,6 +149,8 @@
   --worktree-sidebar-border: #ececec;
   --worktree-sidebar-ring: #c7c7c7;
   --sidebar: #f9f9f9;
+  /* the workspace rail: a shade darker than the sidebar, so the two read as separate columns */
+  --rail: #efefef;
   --sidebar-foreground: #0d0d0d;
   --sidebar-primary: #0d0d0d;
   --sidebar-primary-foreground: #ffffff;
@@ -232,6 +235,7 @@
   --worktree-sidebar-border: rgb(255 255 255 / 0.1);
   --worktree-sidebar-ring: #737373;
   --sidebar: #171717;
+  --rail: #0f0f0f;
   --sidebar-foreground: #fafafa;
   --sidebar-primary: #e5e5e5;
   --sidebar-primary-foreground: #171717;

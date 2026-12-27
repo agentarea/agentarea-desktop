@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState, type PointerEvent as ReactPointe
 import { ArrowUp, Plus, Puzzle, Square, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store';
-import type { Session } from '@/data';
+import { isRemote, type Session } from '@/data';
 import { RunnerBadge } from '@/assets/icons';
 import {
   contentId,
@@ -29,7 +29,7 @@ import { PluginFrame } from './PluginFrame';
 import { basename } from './format';
 import { ThreadFolder } from './FileChip';
 import { ApprovalCard, DraftRow, groupMessages, MessageRow, ToolGroup } from './MessageView';
-import { AttachmentChips, Composer } from './Composer';
+import { AccessChip, AttachmentChips, Composer, QueuedMessages, usePasteImages } from './Composer';
 import { ContextPanel, ContextToggle, useContextPanel } from './ContextPanel';
 import { DropOverlay } from './DropZone';
 
@@ -442,9 +442,9 @@ function AppPane({ leaf, app, full }: { leaf: Leaf; app: AppRef; full?: boolean 
     <>
       <PaneHeader leaf={leaf} title={app.title}>
         <span className="flex-1" />
-        <span className="shrink-0 rounded-full border border-border px-1.5 py-px text-[10px] text-muted-foreground">
-          {app.kind === 'local' ? 'Local' : 'Cloud'}
-        </span>
+        {app.kind !== 'local' && (
+          <span className="shrink-0 rounded-full border border-border px-1.5 py-px text-[10px] text-muted-foreground">Cloud</span>
+        )}
       </PaneHeader>
       <AppView key={app.key} app={app} chrome={false} onOpenLinked={openLinked} />
     </>
@@ -505,7 +505,7 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
   const needsReply = !running && last?.role === 'assistant';
   const recent = session.messages.slice(-TILE_TRANSCRIPT_SIZE);
   const fresh = session.messages.length === 0;
-  const folderLabel = session.runner === 'cloud' ? null : session.cwd ? basename(session.cwd) : null;
+  const folderLabel = !isRemote(session) && session.cwd ? basename(session.cwd) : null;
   const [ctx, setCtx] = useState(false);
 
   return (
@@ -557,7 +557,13 @@ function PaneBody({ leaf, session, focused }: { leaf: Leaf; session: Session; fo
           </div>
 
           <div className="shrink-0 border-t border-border p-2">
+            <QueuedMessages session={session} />
             <AttachmentChips session={session} />
+            {session.runner !== 'cloud' && session.access === 'full' && (
+              <div className="mb-1.5 flex">
+                <AccessChip session={session} />
+              </div>
+            )}
             <TileComposer session={session} />
           </div>
         </>
@@ -571,11 +577,12 @@ function TileComposer({ session }: { session: Session }) {
   const send = useAppStore((s) => s.send);
   const stop = useAppStore((s) => s.stop);
   const [draft, setDraft] = useState('');
-  const canStop = running && session.runner !== 'cloud';
+  const canStop = running && (session.runner !== 'cloud' || !!session.resumeId) && !draft.trim();
+  const onPaste = usePasteImages(session);
 
   const submit = () => {
     const text = draft.trim();
-    if (!text || running) return;
+    if (!text) return;
     setDraft('');
     void send(session.id, text);
   };
@@ -584,12 +591,12 @@ function TileComposer({ session }: { session: Session }) {
     <div
       className={cn(
         'flex items-end gap-1.5 rounded-xl border border-border bg-background px-2.5 py-1.5 transition-colors focus-within:border-muted-foreground/30',
-        running && 'opacity-70',
       )}
     >
       <textarea
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
+        onPaste={onPaste}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
@@ -597,8 +604,7 @@ function TileComposer({ session }: { session: Session }) {
           }
         }}
         rows={1}
-        disabled={running}
-        placeholder={running ? 'Working…' : 'Reply…'}
+        placeholder={running ? 'Queue a message…' : 'Reply…'}
         className="max-h-20 min-h-6 w-full resize-none bg-transparent py-0.5 text-[12.5px] outline-none field-sizing-content placeholder:text-muted-foreground disabled:cursor-not-allowed"
       />
       {canStop ? (
@@ -612,8 +618,8 @@ function TileComposer({ session }: { session: Session }) {
       ) : (
         <button
           onClick={submit}
-          disabled={!draft.trim() || running}
-          aria-label="Send"
+          disabled={!draft.trim()}
+          aria-label={running ? 'Queue message' : 'Send'}
           className="mb-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:bg-[#d9d9d9] disabled:opacity-100"
         >
           <ArrowUp className="size-3.5" />
@@ -690,7 +696,8 @@ function WithContext({ session, children }: { session: Session; children: React.
     <div className="flex min-h-0 flex-1">
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {children}
-        <ContextToggle session={session} className="absolute top-2 right-3 z-10" />
+        {/* Up in the main header row, level with the traffic lights. */}
+        <ContextToggle session={session} className="absolute -top-10 right-3 z-10" />
       </div>
       {open && <ContextPanel session={session} />}
     </div>

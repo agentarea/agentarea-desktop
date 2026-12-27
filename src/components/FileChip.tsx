@@ -14,7 +14,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import type { Session } from '@/data';
+import { isRemote, type Session } from '@/data';
 
 /** The folder the thread's agent works in: relative file links resolve against it. */
 const FolderContext = createContext<string | null>(null);
@@ -36,7 +36,7 @@ export function ThreadFolder({ session, children }: { session: Session; children
   const [dir, setDir] = useState<string | null>(session.cwd ?? sessionDirs.get(session.id) ?? null);
   useEffect(() => {
     void loadHome();
-    if (session.runner === 'cloud') return setDir(null);
+    if (isRemote(session)) return setDir(null);
     if (session.cwd) return setDir(session.cwd);
     const known = sessionDirs.get(session.id);
     if (known) return setDir(known);
@@ -51,7 +51,7 @@ export function ThreadFolder({ session, children }: { session: Session; children
     return () => {
       live = false;
     };
-  }, [session.id, session.cwd, session.runner]);
+  }, [session.id, session.cwd, session.runner, session.machine]);
   return <FolderContext.Provider value={dir}>{children}</FolderContext.Provider>;
 }
 

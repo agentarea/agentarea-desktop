@@ -393,7 +393,7 @@ fn http_reply(body: &str, sse: bool, id: u64) -> Option<Reply> {
 
 #[cfg(unix)]
 extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+    pub(crate) fn kill(pid: i32, sig: i32) -> i32;
 }
 
 impl Server {
@@ -485,7 +485,7 @@ pub(crate) fn stop_servers(servers: &[Arc<Server>], grace: Duration) {
 /// `$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin` plus the folder the
 /// command really lives in, ahead of the inherited PATH: a GUI app has no shell
 /// PATH, and `npx` is a `#!/usr/bin/env node` script that must find `node`.
-fn child_path(bin: &std::path::Path) -> String {
+pub(crate) fn child_path(bin: &std::path::Path) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut dirs: Vec<String> = Vec::new();
     if let Some(dir) = bin.canonicalize().ok().and_then(|p| p.parent().map(|d| d.display().to_string())) {

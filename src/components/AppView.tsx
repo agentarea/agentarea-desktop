@@ -110,9 +110,9 @@ export function AppView({
             {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
             {pinned ? 'Pinned' : 'Pin'}
           </button>
-          <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-            {local ? 'Local' : 'Cloud'}
-          </span>
+          {!local && (
+            <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">Cloud</span>
+          )}
           {onClose && (
             <button
               onClick={onClose}

@@ -5,7 +5,8 @@
  * `agent-approval` / `agent-approval-resolved` (things waiting on the user)
  * and `agent-turn-end`.
  */
-import type { Message } from '../data';
+import type { Access, Message } from '../data';
+import { toolsOff } from './toolsOff';
 
 export type LocalRunner = 'claude' | 'codex';
 
@@ -48,6 +49,7 @@ export async function runLocal(args: {
   cwd: string | null;
   model: string | null;
   effort: string | null;
+  access: Access;
   /** cloud data sources: the workspace (slug, for `/v1/workspaces/{slug}/` paths; display name) and API base */
   workspace: string | null;
   workspaceName: string | null;
@@ -56,7 +58,8 @@ export async function runLocal(args: {
   toolsKey: string;
 }): Promise<void> {
   const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('run_agent', { ...args });
+  // What the user switched off for this thread (Context panel → Tools).
+  await invoke('run_agent', { ...args, toolsOff: toolsOff(args.sessionId) });
 }
 
 export async function approveLocal(sessionId: string, id: string, decision: Decision): Promise<void> {

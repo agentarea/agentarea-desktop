@@ -15,7 +15,10 @@
 //!   `control_response` (`{"behavior":"allow"|"deny",…}`) on stdin. Stop is a
 //!   `control_request` with subtype `interrupt` on the same channel.
 //!
-//! Approval policy, like Codex's default "Auto": reads, edits inside the
+//! What runs without asking is the thread's `Access` mode, fixed for the life of
+//! a process (a change restarts it on the next turn). "Ask" asks for every
+//! command and edit, "Full access" has no sandbox and asks nothing. The default,
+//! "Auto", is like Codex's own: reads, edits inside the
 //! thread's folder and shell commands in the OS sandbox (writes confined to
 //! the folder, no network) run without asking — Claude: `acceptEdits` +
 //! Read/Glob/Grep + sandboxed Bash auto-allowed; Codex: `on-request` with the
@@ -54,6 +57,68 @@ const STDERR_TAIL: usize = 4000;
 pub enum Kind {
     Claude,
     Codex,
+}
+
+/// What a local agent may do without asking, from least to most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Access {
+    Ask,
+    Auto,
+    Full,
+}
+
+impl Access {
+    pub fn parse(s: &str) -> Result<Access, String> {
+        match s {
+            "ask" => Ok(Access::Ask),
+            "auto" => Ok(Access::Auto),
+            "full" => Ok(Access::Full),
+            other => Err(format!("unknown access mode: {other}")),
+        }
+    }
+
+    pub fn claude_args(self) -> &'static [&'static str] {
+        match self {
+            // Listed as "manual" by newer CLIs, which still take this name.
+            Access::Ask => &["--permission-mode", "default"],
+            Access::Auto => &["--permission-mode", "acceptEdits"],
+            Access::Full => &["--dangerously-skip-permissions"],
+        }
+    }
+
+    pub fn claude_settings(self) -> Value {
+        match self {
+            // The mode alone lets read-only commands through, and the folder's own
+            // settings may allow more; an `ask` rule wins over both.
+            Access::Ask => json!({
+                "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": false },
+                "permissions": { "ask": ["Bash", "Monitor", "Edit", "Write", "NotebookEdit"] },
+            }),
+            Access::Auto => json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } }),
+            // Said outright: the folder's own settings may switch the sandbox on.
+            Access::Full => json!({ "sandbox": { "enabled": false } }),
+        }
+    }
+
+    /// Codex's `approvalPolicy` and sandbox mode. "untrusted" is its strictest:
+    /// all but the read-only commands it knows (`ls`, `cat`, …) ask.
+    pub fn codex_policy(self) -> (&'static str, &'static str) {
+        match self {
+            Access::Ask => ("untrusted", "workspace-write"),
+            // Codex's own default ("Auto"): commands run in the sandbox without
+            // asking; the model asks only to step outside it (see on_codex_request).
+            Access::Auto => ("on-request", "workspace-write"),
+            Access::Full => ("never", "danger-full-access"),
+        }
+    }
+}
+
+/// The mode a turn really gets: the requested one, but no more than the
+/// organization allows. The platform has no field for such a limit yet, so
+/// there is none to apply today; once it has one, it is read here.
+pub fn cap_access(requested: Access) -> Access {
+    let limit: Option<Access> = None;
+    limit.map_or(requested, |l| requested.min(l))
 }
 
 /// What the UI hears about a thread's process.
@@ -145,6 +210,7 @@ impl Drop for Guards {
 
 pub struct Proc {
     kind: Kind,
+    access: Access,
     session_id: String,
     /// What it was started with; a turn asking for something else restarts it.
     signature: u64,
@@ -276,6 +342,7 @@ impl Runners {
     pub fn spawn(
         &self,
         kind: Kind,
+        access: Access,
         session_id: &str,
         signature: u64,
         mut cmd: Command,
@@ -296,6 +363,7 @@ impl Runners {
         let stderr = child.stderr.take().expect("piped stderr");
         let proc = Arc::new(Proc {
             kind,
+            access,
             session_id: session_id.to_string(),
             signature,
             cwd: cwd.to_path_buf(),
@@ -460,6 +528,8 @@ impl Runners {
     pub fn answer(&self, session_id: &str, id: &str, decision: Decision) -> Result<(), String> {
         let p = self.get(session_id).ok_or("this thread's agent is no longer running")?;
         let pending = p.state.lock().map_err(|_| "poisoned")?.approvals.remove(id).ok_or("this request was already answered")?;
+        // "Ask" means every time, whatever the UI sent.
+        let decision = if p.access == Access::Ask && decision == Decision::AllowSession { Decision::Allow } else { decision };
         let reply = match pending {
             Pending::Codex { rpc_id, method, params } => {
                 json!({ "jsonrpc": "2.0", "id": rpc_id, "result": codex_decision(&method, &params, decision) })
@@ -504,6 +574,7 @@ impl Runners {
             st.approvals.insert(approval.id.clone(), pending);
         }
         let mut approval = approval;
+        approval.can_session &= p.access != Access::Ask;
         approval.detail = p.redactor.redact(&approval.detail);
         approval.reason = approval.reason.map(|r| p.redactor.redact(&r));
         self.emit(p, Event::Approval(approval));
@@ -688,7 +759,7 @@ impl Runners {
                     None => params["fileChanges"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default(),
                 };
                 let extra_root = params["grantRoot"].as_str().is_some();
-                if !extra_root && !paths.is_empty() && paths.iter().all(|f| inside(&p.cwd, f)) {
+                if p.access != Access::Ask && !extra_root && !paths.is_empty() && paths.iter().all(|f| inside(&p.cwd, f)) {
                     reply(codex_decision(method, params, Decision::Allow));
                     return;
                 }
@@ -744,13 +815,13 @@ pub fn codex_init_params() -> Value {
 fn codex_open(p: &Proc, t: CodexThread) -> Result<(), String> {
     p.rpc("initialize", codex_init_params(), RPC_TIMEOUT)?;
     p.write(&json!({ "jsonrpc": "2.0", "method": "initialized" }))?;
-    let mut params = json!({
-        "cwd": t.cwd.display().to_string(),
-        // Codex's own default ("Auto"): commands run in the sandbox without
-        // asking; the model asks only to step outside it (see on_codex_request).
-        "approvalPolicy": "on-request",
-        "sandbox": "workspace-write",
-    });
+    let (approval, sandbox) = p.access.codex_policy();
+    let mut params = json!({ "cwd": t.cwd.display().to_string(), "approvalPolicy": approval, "sandbox": sandbox });
+    if p.access == Access::Ask {
+        // Some accounts have an automatic reviewer answer approvals by default.
+        params["approvalsReviewer"] = json!("user");
+        params["config"] = codex_untrusted(&t.cwd);
+    }
     if let Some(m) = &t.model {
         params["model"] = json!(m);
     }
@@ -769,6 +840,17 @@ fn codex_open(p: &Proc, t: CodexThread) -> Result<(), String> {
     let id = opened["thread"]["id"].as_str().ok_or("codex didn't return a thread id")?;
     p.state.lock().map_err(|_| "poisoned")?.thread_id = Some(id.to_string());
     Ok(())
+}
+
+/// Codex trusts a git folder it is started in and then loads its `.codex`, whose
+/// rules can let commands run unasked. The parents too: a folder counts as
+/// trusted when its repository's root is.
+fn codex_untrusted(cwd: &Path) -> Value {
+    let real = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let folders = cwd.ancestors().chain(real.ancestors());
+    let projects: serde_json::Map<String, Value> =
+        folders.map(|f| (f.display().to_string(), json!({ "trust_level": "untrusted" }))).collect();
+    json!({ "projects": projects })
 }
 
 /// Approval ids the UI sees: Codex request ids are numbers, Claude's are uuids.
@@ -885,6 +967,13 @@ fn inside(root: &Path, path: &str) -> bool {
 /// Models the user's Codex account offers, from `model/list` on a short-lived
 /// `codex app-server` (with the same private CODEX_HOME the threads use).
 pub fn codex_model_list(program: &Path, home: &Path) -> Result<Vec<Value>, String> {
+    let result = codex_rpc_once(program, home, "model/list", json!({ "limit": 100 }))?;
+    Ok(result["data"].as_array().cloned().unwrap_or_default())
+}
+
+/// One JSON-RPC call on a short-lived `codex app-server`: handshake, the
+/// call, then the process goes. Its `result`, or the error's message.
+pub fn codex_rpc_once(program: &Path, home: &Path, method: &str, params: Value) -> Result<Value, String> {
     let mut child = Command::new(program)
         .env("CODEX_HOME", home)
         .args(["app-server", "--disable", "apps", "--disable", "plugins", "--disable", "hooks"])
@@ -908,7 +997,7 @@ pub fn codex_model_list(program: &Path, home: &Path) -> Result<Vec<Value>, Strin
     let requests = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": codex_init_params() }),
         json!({ "jsonrpc": "2.0", "method": "initialized" }),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": { "limit": 100 } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params }),
     ];
     for r in requests {
         let _ = writeln!(stdin, "{r}");
@@ -917,16 +1006,31 @@ pub fn codex_model_list(program: &Path, home: &Path) -> Result<Vec<Value>, Strin
     let reply = rx.recv_timeout(Duration::from_secs(20));
     let _ = child.kill();
     let _ = child.wait();
-    let reply = reply.map_err(|_| "codex app-server didn't list models".to_string())?;
+    let reply = reply.map_err(|_| format!("codex app-server didn't answer {method}"))?;
     if let Some(err) = reply.get("error") {
-        return Err(format!("model/list: {}", err["message"].as_str().unwrap_or("failed")));
+        return Err(format!("{method}: {}", err["message"].as_str().unwrap_or("failed")));
     }
-    Ok(reply["result"]["data"].as_array().cloned().unwrap_or_default())
+    Ok(reply["result"].clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_modes() {
+        assert_eq!(Access::parse("auto"), Ok(Access::Auto));
+        for bad in ["", "Full", "bypassPermissions", "auto "] {
+            assert!(Access::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Access::Ask < Access::Auto && Access::Auto < Access::Full, "capping takes the lesser");
+        assert_eq!(cap_access(Access::Full), Access::Full, "no limit exists yet");
+        let untrusted = codex_untrusted(Path::new("/no/repo/sub"));
+        assert!(["/no/repo/sub", "/no/repo"].iter().all(|f| untrusted["projects"][f]["trust_level"] == "untrusted"));
+        assert_eq!(Access::Ask.codex_policy(), ("untrusted", "workspace-write"));
+        assert_eq!(Access::Auto.codex_policy(), ("on-request", "workspace-write"));
+        assert_eq!(Access::Full.codex_policy(), ("never", "danger-full-access"));
+    }
 
     #[test]
     fn unwraps_login_shells() {

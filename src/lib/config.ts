@@ -85,5 +85,12 @@ export const config = {
   scopes: ['api', 'openid', 'offline', 'offline_access', 'email', 'profile'],
 };
 
+/** The web app of the current server; null for one whose web address we don't know. */
+export function webAppUrl(path: string): string | null {
+  const web: Record<string, string> = { ai: 'https://app.agentarea.ai', ru: 'https://app.agentarea.ru', local: 'http://localhost:3000' };
+  const base = web[currentEnv().id];
+  return base ? `${base}${path}` : null;
+}
+
 /** Fixed loopback port — must match the port in `redirectUri` and the Rust server. */
 export const LOOPBACK_PORT = 14321;

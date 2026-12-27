@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Workspace } from '@/lib/api';
 import {
   Moon,
   Sun,
@@ -25,6 +26,10 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { LoginScreen } from '@/components/LoginScreen';
 import { UpdateBanner } from '@/components/UpdateBanner';
+import { ConnectDialog } from '@/components/ConnectDialog';
+import { MachineDialog } from '@/components/MachineDialog';
+import { ThreadResults, ThreadSearchField, ThreadsNotice } from '@/components/ThreadSearch';
+import { watchForNotifications } from '@/lib/notify';
 import { DragLayer, SplitView, startPaneDrag, startThreadDrag, useContentTitle } from '@/components/SplitView';
 import { AppsPanel, useAppsAttention, useAppsScreen } from '@/components/AppsPanel';
 import { InboxView } from '@/components/InboxView';
@@ -39,10 +44,11 @@ import { useLocalMcp } from '@/lib/localMcp';
 import { useDragDropTarget } from '@/components/DropZone';
 import { PluginEntry, SectionHeader, SectionOrder, SidebarDragLayer, SidebarSection } from '@/components/SidebarSections';
 import { fillOrder, isCollapsed, isPluginSection, pluginSection, useSidebarLayout } from '@/lib/sidebarLayout';
-import { RunnerBadge, RUNNER_LABEL } from '@/assets/icons';
+import { RunnerBadge } from '@/assets/icons';
 import { leaves, threadIds, usePanes, type Node } from '@/lib/panes';
 import { defaultGroupName, useGroups } from '@/lib/groups';
 import { useAppStore } from '@/store';
+import { useLimitsRefresh } from '@/components/RunnerLimits';
 import type { Workspace as WorkspaceInfo } from '@/lib/api';
 
 export default function App() {
@@ -57,6 +63,8 @@ export default function App() {
     <div className={cn('h-full', theme === 'dark' && 'dark')}>
       {authStatus === 'authenticated' ? <Workspace /> : <LoginScreen />}
       <UpdateBanner />
+      <ConnectDialog />
+      <MachineDialog />
     </div>
   );
 }
@@ -167,6 +175,23 @@ function Workspace() {
     const t = setInterval(() => void loadInbox(), 30_000);
     return () => clearInterval(t);
   }, [connected, loadInbox]);
+
+  // Workspaces and tasks also appear elsewhere (web, triggers): look again when
+  // the window comes back to the front and once a minute, like Slack.
+  const refresh = useAppStore((s) => s.refresh);
+  useLimitsRefresh();
+  useEffect(watchForNotifications, []);
+  useEffect(() => {
+    if (!connected) return;
+    const onFocus = () => void refresh();
+    window.addEventListener('focus', onFocus);
+    const t = setInterval(() => void refresh(), 60_000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      clearInterval(t);
+    };
+  }, [connected, refresh]);
+
 
   // An app opened from the sidebar or the Apps screen: show it full-width.
   const openedApp = usePinnedApps((s) => s.opened);
@@ -357,7 +382,7 @@ function SidebarToggle({ open, onToggle }: { open: boolean; onToggle: () => void
             onClick={onToggle}
             aria-label={label}
             aria-expanded={open}
-            className="fixed top-[3px] left-[76px] z-40 flex size-[22px] items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.07] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+            className="fixed top-[15px] left-[82px] z-40 flex size-[22px] items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.07] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <PanelLeft className="size-[15px]" />
           </button>
@@ -398,7 +423,6 @@ function MainHeader({
           {maximized && <span className="ml-2 shrink-0 text-[11px] text-muted-foreground-subtle">Esc to go back</span>}
         </>
       )}
-      <AccountMenu />
     </div>
   );
 }
@@ -683,6 +707,7 @@ function Sidebar({
   const selectedId = useAppStore((s) => s.selectedId);
   const running = useAppStore((s) => s.running);
   const inThreads = view === 'threads';
+  const [query, setQuery] = useState('');
   const cloudInbox = useAppStore((s) => s.cloudInbox);
   const approvals = useAppStore((s) => s.approvals);
   const appsAttention = useAppsAttention();
@@ -746,39 +771,49 @@ function Sidebar({
           }}
         />
         <SidebarNavItem icon={KeyRound} label="Secrets" active={view === 'secrets'} onClick={() => onChangeView('secrets')} />
+        <ThreadSearchField query={query} onChange={setQuery} />
       </div>
+      <ThreadsNotice />
 
       {/* One scroll area for every section, so an open plugin panel never hides
           Threads. Radix wraps content in a display:table div that grows with
           the longest title; make it a block so titles truncate and row badges
           stay visible. */}
       <ScrollArea className="min-h-0 flex-1" viewportClassName="[&>div]:!block">
-        <SectionOrder.Provider value={order}>
-          <div className="flex flex-col px-2.5 pb-2">
-            {order.map((id, i) => (
-              <SidebarSection key={id} id={id} gap={i === 0 || !(isPluginSection(id) && isPluginSection(order[i - 1]))}>
-                {id === 'pinned' ? (
-                  <PinnedAppsSection active={view === 'app-page'} />
-                ) : id === 'groups' ? (
-                  <GroupsSection active={inThreads} onOpen={onOpenGroup} />
-                ) : id === 'threads' ? (
-                  <ThreadsSection
-                    inThreads={inThreads}
-                    openIds={openIds}
-                    selectedId={selectedId}
-                    onOpenThread={onOpenThread}
-                  />
-                ) : (
-                  <PluginEntry
-                    plugin={pluginById.get(id)!}
-                    active={view === 'plugin-page' && pluginTarget === pluginById.get(id)!.id}
-                  />
-                )}
-              </SidebarSection>
-            ))}
-          </div>
-        </SectionOrder.Provider>
+        {query.trim() ? (
+          <ThreadResults query={query} selectedId={inThreads ? selectedId : null} onOpenThread={onOpenThread} />
+        ) : (
+          <SectionOrder.Provider value={order}>
+            <div className="flex flex-col px-2.5 pb-2">
+              {order.map((id, i) => (
+                <SidebarSection key={id} id={id} gap={i === 0 || !(isPluginSection(id) && isPluginSection(order[i - 1]))}>
+                  {id === 'pinned' ? (
+                    <PinnedAppsSection active={view === 'app-page'} />
+                  ) : id === 'groups' ? (
+                    <GroupsSection active={inThreads} onOpen={onOpenGroup} />
+                  ) : id === 'threads' ? (
+                    <ThreadsSection
+                      inThreads={inThreads}
+                      openIds={openIds}
+                      selectedId={selectedId}
+                      onOpenThread={onOpenThread}
+                    />
+                  ) : (
+                    <PluginEntry
+                      plugin={pluginById.get(id)!}
+                      active={view === 'plugin-page' && pluginTarget === pluginById.get(id)!.id}
+                    />
+                  )}
+                </SidebarSection>
+              ))}
+            </div>
+          </SectionOrder.Provider>
+        )}
       </ScrollArea>
+      <div className="flex shrink-0 items-center gap-2 px-2.5 pt-1 pb-2.5">
+        <span className="flex-1" />
+        <AccountMenu />
+      </div>
       <SidebarDragLayer />
     </aside>
   );
@@ -821,7 +856,7 @@ function ThreadsSection({
                     : 'hover:bg-sidebar-hover',
               )}
             >
-              <RunnerBadge runner={s.runner} className="size-3.5 shrink-0 text-muted-foreground" />
+              <RunnerBadge runner={s.machine?.cli ?? s.runner} className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1 truncate text-[13px] leading-tight">{s.title}</span>
               {approvals[s.id]?.length ? (
                 <span
@@ -832,11 +867,11 @@ function ThreadsSection({
                 </span>
               ) : running[s.id] ? (
                 <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-chart-2" />
-              ) : (
+              ) : s.runner === 'cloud' ? (
                 <span className="shrink-0 text-[11px] text-muted-foreground-subtle group-hover:hidden">
-                  {s.runner === 'cloud' ? (s.agent?.name ?? 'Cloud') : RUNNER_LABEL[s.runner]}
+                  {s.machine ? 'This Mac' : (s.agent?.name ?? 'Cloud')}
                 </span>
-              )}
+              ) : null}
               <button
                 onClick={(e) => {
                   e.stopPropagation();
@@ -953,9 +988,9 @@ function PinnedAppsSection({ active }: { active: boolean }) {
           >
             <EntityIcon name={a.title} icons={a.icons} seed={a.seed} className="size-4 rounded-[5px] text-[7px]" />
             <span className="min-w-0 flex-1 truncate">{a.title}</span>
-            <span className="shrink-0 text-[10.5px] text-muted-foreground-subtle group-hover:hidden">
-              {a.kind === 'local' ? 'Local' : 'Cloud'}
-            </span>
+            {a.kind !== 'local' && (
+              <span className="shrink-0 text-[10.5px] text-muted-foreground-subtle group-hover:hidden">Cloud</span>
+            )}
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -1029,8 +1064,8 @@ function userInitials(name: string | undefined, email: string | undefined): stri
 }
 
 /**
- * The account, top right: theme, environment and connection, sign out. The
- * connection shows on the avatar only when something is wrong.
+ * The account, bottom left: who is signed in, theme, sign out. A broken
+ * connection shows only inside the menu, with a way to reconnect.
  */
 function AccountMenu() {
   const theme = useAppStore((s) => s.settings.theme);
@@ -1051,7 +1086,7 @@ function AccountMenu() {
         <button
           aria-label={problem ? `Account — ${conn.label}` : 'Account'}
           title={problem ? `${envLabel} · ${conn.label}` : (name ?? email ?? 'Not signed in')}
-          className="absolute right-3 flex size-7 items-center justify-center rounded-full bg-foreground/[0.07] text-[11px] font-semibold text-foreground/70 outline-none transition-colors hover:bg-foreground/[0.11] focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground data-[state=open]:bg-foreground/[0.13]"
+          className="relative flex size-7 shrink-0 items-center justify-center rounded-full bg-foreground/[0.07] text-[11px] font-semibold text-foreground/70 outline-none transition-colors hover:bg-foreground/[0.11] focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground data-[state=open]:bg-foreground/[0.13]"
         >
           {userInitials(name, email)}
           {problem && (
@@ -1059,7 +1094,7 @@ function AccountMenu() {
           )}
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" sideOffset={6} className="w-60">
+      <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-60">
         <div className="flex flex-col gap-1 px-2 py-1.5">
           {signedIn ? (
             <>

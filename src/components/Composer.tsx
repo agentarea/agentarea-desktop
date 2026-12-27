@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ClipboardEvent } from 'react';
+import { Dialog } from 'radix-ui';
 import {
   Plug,
   Sparkles,
@@ -15,6 +16,10 @@ import {
   Clock,
   Library,
   Laptop,
+  Plus,
+  Hand,
+  ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -30,12 +35,60 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useAppStore, type MemberKind } from '@/store';
 import { RunnerBadge, RUNNER_LABEL, ClaudeIcon, CodexIcon } from '@/assets/icons';
+import { RunnerLimits, RunnerLimitsHint } from './RunnerLimits';
 import { basename } from './format';
-import type { CatalogItem, Session } from '@/data';
+import { cn } from '@/lib/utils';
+import { isRemote, type Access, type CatalogItem, type Session } from '@/data';
 import { modelsFor } from '@/lib/models';
 import { usePlugins } from '@/lib/plugins';
 import { EntityIcon } from './EntityIcon';
 import { AgentToolsChip } from './ContextPanel';
+import { useConnectDialog } from './ConnectDialog';
+import { MachineMenu, MACHINE_CLI } from './MachineDialog';
+
+/** Images pasted into a local thread are attached; a paste that carries text stays text. */
+export function usePasteImages(session: Session) {
+  const pasteImages = useAppStore((s) => s.pasteImages);
+  return (e: ClipboardEvent) => {
+    if (session.runner === 'cloud' || e.clipboardData.types.includes('text/plain')) return;
+    const images = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+    if (!images.length) return;
+    e.preventDefault();
+    void pasteImages(session.id, images);
+  };
+}
+
+/** Messages written while the agent works; sent one by one as its turns end. */
+export function QueuedMessages({ session }: { session: Session }) {
+  const queued = useAppStore((s) => s.queued[session.id]);
+  const running = useAppStore((s) => !!s.running[session.id]);
+  const removeQueued = useAppStore((s) => s.removeQueued);
+  const sendQueued = useAppStore((s) => s.sendQueued);
+  if (!queued?.length) return null;
+  return (
+    <div className="mb-2 flex flex-col gap-1 px-1">
+      {queued.map((q) => (
+        <div key={q.id} className="flex items-center gap-2 rounded-lg bg-secondary px-2.5 py-1.5 text-[12px] text-secondary-foreground">
+          <Clock className="size-3 shrink-0 text-muted-foreground" aria-label="Queued" />
+          <span className="min-w-0 flex-1 truncate">{q.text}</span>
+          {q.files.length > 0 && <Paperclip className="size-3 shrink-0 text-muted-foreground" aria-label="With attachments" />}
+          <button
+            onClick={() => removeQueued(session.id, q.id)}
+            aria-label="Remove queued message"
+            className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      ))}
+      {!running && (
+        <Button size="xs" variant="outline" className="self-start" onClick={() => void sendQueued(session.id)}>
+          Send queued
+        </Button>
+      )}
+    </div>
+  );
+}
 
 /* ── Composer: prompt + attachments + tools + where it runs ─ */
 
@@ -47,23 +100,26 @@ export function Composer({ session, autoFocus }: { session: Session; autoFocus?:
   const stop = useAppStore((s) => s.stop);
   const [draft, setDraft] = useState('');
   // A local turn can be interrupted; a cloud one is managed in AgentArea.
-  const canStop = running && session.runner !== 'cloud';
+  const canStop = running && (session.runner !== 'cloud' || !!session.resumeId) && !draft.trim();
+  const onPaste = usePasteImages(session);
 
   const submit = () => {
     const text = draft.trim();
-    if (!text || running) return;
+    if (!text) return;
     setDraft('');
     void send(session.id, text);
   };
 
   return (
     <div>
+      <QueuedMessages session={session} />
       <AttachmentChips session={session} />
       <div className="rounded-3xl border border-border bg-background p-2.5 shadow-[0_2px_12px_rgba(0,0,0,0.06)] transition-shadow focus-within:shadow-[0_2px_16px_rgba(0,0,0,0.09)]">
         <textarea
           value={draft}
           autoFocus={autoFocus}
           onChange={(e) => setDraft(e.target.value)}
+          onPaste={onPaste}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
@@ -75,11 +131,11 @@ export function Composer({ session, autoFocus }: { session: Session; autoFocus?:
           className="max-h-48 min-h-9 w-full resize-none bg-transparent px-2.5 py-2 text-[14.5px] outline-none field-sizing-content placeholder:text-muted-foreground"
         />
         <div className="flex items-center gap-1 px-0.5 pt-1">
-          {session.runner === 'cloud' ? (
+          {session.machine ? null : session.runner === 'cloud' ? (
             <AgentToolsChip session={session} />
           ) : (
             <>
-              <MemberPicker session={session} kind="mcp" label="MCP" icon={Plug} items={mcps} selected={session.mcpIds} />
+              <MemberPicker session={session} kind="mcp" label="Connectors" icon={Plug} items={mcps} selected={session.mcpIds} />
               <MemberPicker
                 session={session}
                 kind="skill"
@@ -99,7 +155,8 @@ export function Composer({ session, autoFocus }: { session: Session; autoFocus?:
             <Button
               size="icon"
               className="size-8 rounded-full disabled:bg-[#d9d9d9] disabled:opacity-100"
-              disabled={!draft.trim() || running}
+              disabled={!draft.trim()}
+              aria-label={running ? 'Queue message' : 'Send'}
               onClick={submit}
             >
               <ArrowUp className="size-4" />
@@ -110,9 +167,11 @@ export function Composer({ session, autoFocus }: { session: Session; autoFocus?:
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5 px-1">
         <RunnerPicker session={session} />
         <ModelChip session={session} />
+        <AccessChip session={session} />
         {/* Folder, data, attachments and touched files live in the Context panel; the folder
             stays here until the first message, while it can still be chosen. */}
         {session.messages.length === 0 && <FolderChip session={session} />}
+        <RunnerLimits runner={session.machine?.cli ?? session.runner} />
       </div>
     </div>
   );
@@ -154,14 +213,17 @@ export function RunnerPicker({ session }: { session: Session }) {
   const setRunner = useAppStore((s) => s.setRunner);
   // A thread keeps its runner: the next turn resumes that runner's own session.
   const locked = session.resumeId !== null || session.messages.some((m) => m.role === 'user');
-  const label =
-    session.runner === 'cloud' ? `Cloud · ${session.agent?.name ?? 'agent'}` : `Local · ${RUNNER_LABEL[session.runner]}`;
+  const label = session.machine
+    ? `This Mac via AgentArea · ${MACHINE_CLI[session.machine.cli]}`
+    : session.runner === 'cloud'
+      ? `Cloud · ${session.agent?.name ?? 'agent'}`
+      : RUNNER_LABEL[session.runner];
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild disabled={locked}>
         <button className="flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:hover:bg-transparent">
-          <RunnerBadge runner={session.runner} className="size-3.5" />
+          <RunnerBadge runner={session.machine?.cli ?? session.runner} className="size-3.5" />
           {label}
           {!locked && <ChevronDown className="size-3 opacity-60" />}
         </button>
@@ -170,10 +232,13 @@ export function RunnerPicker({ session }: { session: Session }) {
         <DropdownMenuLabel>Run locally</DropdownMenuLabel>
         <DropdownMenuItem onSelect={() => setRunner(session.id, 'claude')}>
           <ClaudeIcon className="size-3.5" /> Claude Code
+          <RunnerLimitsHint runner="claude" />
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setRunner(session.id, 'codex')}>
           <CodexIcon className="size-3.5" /> Codex
+          <RunnerLimitsHint runner="codex" />
         </DropdownMenuItem>
+        {connected && <MachineMenu session={session} />}
         <DropdownMenuSeparator />
         <DropdownMenuLabel>Delegate to AgentArea</DropdownMenuLabel>
         {!connected && <div className="px-2.5 py-1.5 text-xs text-muted-foreground">Connect to AgentArea first</div>}
@@ -191,12 +256,12 @@ export function RunnerPicker({ session }: { session: Session }) {
   );
 }
 
-/** Folder the local agent works in. Fixed once the thread has a user message; hidden for cloud. */
+/** Folder the agent works in on this Mac. Fixed once the thread has a user message; hidden for cloud. */
 export function FolderChip({ session }: { session: Session }) {
   const pickFolder = useAppStore((s) => s.pickFolder);
   const setFolder = useAppStore((s) => s.setFolder);
   const recent = useAppStore((s) => s.recentFolders);
-  if (session.runner === 'cloud') return null;
+  if (isRemote(session)) return null;
   const locked = session.messages.some((m) => m.role === 'user');
   const name = session.cwd ? basename(session.cwd) : 'Thread folder';
 
@@ -340,19 +405,22 @@ export function ModelChip({ session }: { session: Session }) {
   const codexModels = useAppStore((s) => s.codexModels);
   const setModel = useAppStore((s) => s.setModel);
   const setEffort = useAppStore((s) => s.setEffort);
-  if (session.runner === 'cloud') return null;
-  const models = modelsFor(session.runner, codexModels);
+  const cli = session.machine?.cli ?? session.runner;
+  if (cli === 'cloud') return null;
+  // A task keeps the model it was created with.
+  const locked = !!session.machine && session.messages.some((m) => m.role === 'user');
+  const models = modelsFor(cli, codexModels);
   const model = models.find((m) => m.id === session.model) ?? null;
   const efforts = model?.efforts ?? models[0]?.efforts ?? [];
   const label = `${model?.name ?? 'Default model'}${session.effort ? ` · ${session.effort}` : ''}`;
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button className="flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+      <DropdownMenuTrigger asChild disabled={locked}>
+        <button className="flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:hover:bg-transparent">
           <Brain className="size-3.5" />
           <span className="max-w-[180px] truncate">{label}</span>
-          <ChevronDown className="size-3 opacity-60" />
+          {!locked && <ChevronDown className="size-3 opacity-60" />}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="max-h-96 w-60 overflow-y-auto">
@@ -395,6 +463,102 @@ export function ModelChip({ session }: { session: Session }) {
   );
 }
 
+const ACCESS: Record<Access, { label: string; icon: typeof Hand; about: string }> = {
+  ask: { label: 'Ask', icon: Hand, about: 'Asks before every command and file edit' },
+  auto: { label: 'Auto', icon: ShieldCheck, about: 'Works in the thread folder on its own, asks to go outside it' },
+  full: { label: 'Full access', icon: ShieldAlert, about: 'No sandbox and no approvals' },
+};
+
+/**
+ * What the agent may do without asking, for this thread only. Rust turns the
+ * mode into the CLI's own flags (runners.rs `Access`); full access is
+ * confirmed first and stays marked while it is on.
+ */
+export function AccessChip({ session }: { session: Session }) {
+  const setAccess = useAppStore((s) => s.setAccess);
+  const [confirming, setConfirming] = useState(false);
+  if (session.runner === 'cloud') return null;
+  const { label, icon: Icon } = ACCESS[session.access];
+  const agent = RUNNER_LABEL[session.runner];
+  const about = (a: Access) =>
+    a === 'ask' && session.runner === 'codex' ? 'Asks before every file edit and command, except read-only ones like ls' : ACCESS[a].about;
+
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            aria-label={`Access: ${label}`}
+            className={cn(
+              'flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors',
+              session.access === 'full'
+                ? 'border-destructive/40 bg-destructive/10 font-medium text-destructive hover:bg-destructive/15'
+                : 'border-border text-muted-foreground hover:bg-accent hover:text-foreground',
+            )}
+          >
+            <Icon className="size-3.5" />
+            {label}
+            <ChevronDown className="size-3 opacity-60" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-72">
+          <DropdownMenuLabel>Access in this thread</DropdownMenuLabel>
+          <DropdownMenuRadioGroup
+            value={session.access}
+            onValueChange={(v) => {
+              if (v !== 'full') setAccess(session.id, v as Access);
+              else if (session.access !== 'full') setConfirming(true);
+            }}
+          >
+            {(Object.keys(ACCESS) as Access[]).map((a) => (
+              <DropdownMenuRadioItem key={a} value={a}>
+                <div className="min-w-0">
+                  <div>{ACCESS[a].label}</div>
+                  <div className="text-[11px] font-normal text-muted-foreground">{about(a)}</div>
+                </div>
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+          <DropdownMenuSeparator />
+          <div className="px-2 py-1.5 text-[11px] text-muted-foreground">A change applies from the next message.</div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Dialog.Root open={confirming} onOpenChange={setConfirming}>
+        {/* No portal: the dark theme is a class on the app wrapper, not on <body>. */}
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/25" />
+        <Dialog.Content
+          role="alertdialog"
+          className="fixed top-1/2 left-1/2 z-50 w-[min(440px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-background p-5 text-foreground shadow-xl"
+        >
+          <Dialog.Title className="text-[15px] font-medium">Give {agent} full access?</Dialog.Title>
+          <Dialog.Description className="mt-2 text-[13px] text-muted-foreground">
+            In this thread it will run any command and change or delete any file your user account can, with network access,
+            without a sandbox and without asking you. A mistake, or instructions hidden in a file or web page it reads, can
+            destroy or leak your data.
+          </Dialog.Description>
+          <div className="mt-4 flex justify-end gap-2">
+            <Dialog.Close asChild>
+              <Button size="sm" variant="ghost" autoFocus>
+                Cancel
+              </Button>
+            </Dialog.Close>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                setAccess(session.id, 'full');
+                setConfirming(false);
+              }}
+            >
+              Give full access
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Root>
+    </>
+  );
+}
+
 function MemberPicker({
   session,
   kind,
@@ -414,6 +578,7 @@ function MemberPicker({
   // Picks are stored on the control plane, so they need a live connection.
   const connected = useAppStore((s) => s.connection === 'connected');
   const workspace = useAppStore((s) => s.workspaces.find((w) => w.id === s.workspaceId)?.name);
+  const connect = useConnectDialog((s) => s.show);
   const picked = items.filter((it) => selected.includes(it.id));
   // Skills: the workspace's own first, then the platform built-ins every workspace shares.
   const groups = [
@@ -466,6 +631,14 @@ function MemberPicker({
             ))}
           </div>
         ))}
+        {kind === 'mcp' && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => connect(session.id)}>
+              <Plus /> Connect an app…
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

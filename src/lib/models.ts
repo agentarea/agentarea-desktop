@@ -18,7 +18,7 @@ export const CLAUDE_MODELS: ModelOption[] = [
   { id: 'opus', name: 'Opus', efforts: CLAUDE_EFFORTS },
   { id: 'sonnet', name: 'Sonnet', efforts: CLAUDE_EFFORTS },
   { id: 'haiku', name: 'Haiku', efforts: CLAUDE_EFFORTS },
-  { id: 'claude-fable-5-1', name: 'Fable 5.1', efforts: CLAUDE_EFFORTS },
+  { id: 'claude-fable-5-2', name: 'Fable 5.2', efforts: CLAUDE_EFFORTS },
 ];
 
 /** Codex models from its cache; empty until Codex has run once on this Mac. */

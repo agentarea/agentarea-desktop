@@ -37,8 +37,8 @@ speaking the CLI's own protocol over stdio:
   per turn on stdin; permission prompts come back over the same pipe
   (`--permission-prompt-tool stdio`), Stop is an `interrupt` control request.
 
-Text streams as it is generated, and a running turn can be stopped. The
-approval policy matches Codex's default "Auto": reads, edits inside the
+Text streams as it is generated, and a running turn can be stopped. By default
+the approval policy matches Codex's "Auto": reads, edits inside the
 thread's folder and shell commands inside the OS sandbox (writes confined to
 the folder, no network) run without asking; stepping outside the sandbox,
 edits elsewhere and other tools ask. Asks show up as Allow / Deny cards in the
@@ -46,6 +46,60 @@ thread, its grid tile and the unified inbox. The AgentArea MCP servers are
 pre-approved — they are governed on the platform side. A process that dies is
 restarted (resuming its session) on the next turn; idle ones are reaped after
 30 minutes; all of them exit with the app.
+
+**Access modes.** Each local thread has a mode, picked next to the model. A
+change applies from the next turn (the process restarts and resumes). Rust maps
+it to flags where the process is started (`Access` in `runners.rs`) and refuses
+any other value.
+
+| Mode | Claude Code | Codex |
+|---|---|---|
+| Ask | `--permission-mode default`, `ask` rules for commands and edits, sandboxed Bash not auto-allowed | `approvalPolicy: untrusted`, `workspace-write`, approvals answered by the user, the folder's own `.codex` not loaded |
+| Auto (default) | `--permission-mode acceptEdits`, sandboxed Bash auto-allowed | `approvalPolicy: on-request`, `workspace-write` |
+| Full access | `--dangerously-skip-permissions`, sandbox off | `approvalPolicy: never`, `danger-full-access` |
+
+In Ask, Codex still runs the read-only commands it knows (`ls`, `cat`) without
+asking: it has no stricter policy. "Allow for this session" is not offered.
+Full access has to be confirmed, covers that one thread, stays marked in the
+composer, and is never what a new thread starts with; plugins can't write to
+such a thread. `cap_access` is the place for an organization's limit; the
+platform has no such setting yet, so nothing is capped today.
+
+**While the agent works.** Messages sent during a turn are queued above the
+composer and go out one by one as turns end. After a stop, an error or a cloud
+task that needs you the queue waits: "Send queued" continues it, and a new
+message goes out alone. Images pasted into a local thread are saved in the
+thread's own folder (`~/AgentArea/<id>`) and attached. When the app is in the
+background, a system notification tells you about an approval, a finished reply
+or a failed turn (`src/lib/notify.ts`).
+
+**On this Mac, through AgentArea.** A thread can also run as a platform task done
+by Claude Code or Codex on this Mac, so the same task is visible and can be
+steered in the web app. It is off until turned on in the runner picker, per
+deployment, workspace and account (`src/lib/machine.ts`, `src-tauri/src/machine.rs`).
+Turning it on creates a personal join token as the signed-in user and starts the
+platform's `agentarea dataplane --personal` as a child. The token goes in a 0600
+file that is removed once the machine has joined; from then on the machine has a
+key of its own. State, CLI profiles and `folders.json` are in `machine/<hash>/`
+in the app data folder. The child starts with the app when left on, restarts
+with a growing delay (1 s to 1 min), and stops on quit, sign-out, a switch of
+deployment and when turned off. "Remove this Mac" also revokes it in the
+workspace.
+
+Such a thread is a cloud thread with `machine` set: `machine_folder` in its task
+is a random key that `folders.json` maps to the path. The app never sends the path
+itself, though the commands and output shown in the workspace can contain it.
+Model and thinking level are fixed by the first message. The platform's approvals
+apply, so there is no access mode, and no attachments.
+
+The `agentarea` binary is not bundled (about 155 MB) and the platform's releases
+don't carry it yet: set `AGENTAREA_BIN` to its path. A server that doesn't have
+`personal` in its join-token schema (`/openapi.json`) leaves the option disabled,
+since it would make a token that shares the Mac with the workspace.
+
+**Connecting apps.** "Connect an app…" in the composer's Connectors menu adds a
+connector to the workspace: sign in in the browser or enter its keys, and it is
+switched on in the thread. MCP servers are set up in the web app, which it opens.
 
 The AgentArea MCP endpoint reaches the CLI through a local proxy
 (`/proxy/agentarea/<secret>` on the app's loopback server) that adds the
@@ -58,7 +112,18 @@ escalations, questions from cloud agents) with local threads that need you:
 pending approvals and replies you haven't read.
 
 A thread keeps its runner once the first message is sent (the next turn resumes
-that runner's own session). Threads live in `localStorage` for now.
+that runner's own session).
+
+**Storage and search.** Threads and messages are in SQLite, `threads.db` in the
+app data folder (mode 0600), kept per deployment and workspace
+(`src-tauri/src/threads_db.rs`, `src/lib/threads.ts`). Only changed rows are
+written: within 400 ms, and at once when a turn ends or the window closes.
+Streamed text is saved when it lands as a message. Vault values are replaced
+with `[secret:NAME]` before writing. Threads from `localStorage` are imported
+once per workspace, which counts only after the rows were read back and match;
+the old copy stays as a backup. If the file can't be read, the sidebar says so
+and nothing is written. The sidebar's search covers titles and message text
+(FTS5; every word matches as a prefix), not tool calls.
 
 **Views.** One pane, or up to four split like Claude desktop: drag a thread,
 an app's sidebar entry or an app card from the Apps screen onto the main area
@@ -215,16 +280,19 @@ src/
   data.ts              # session types + offline mock catalog
   lib/api.ts           # AgentArea REST: catalog + per-session client
   lib/local.ts         # thread processes: run/approve/stop + claude/codex event parsing
+  lib/threads.ts       # threads on disk: load/import, write what changed, search
   lib/vault.ts         # vault secrets: list/create/update/delete (no reads of values)
   lib/localMcp.ts      # local MCP servers: install/start, tools/list → apps
   lib/registry.ts      # Recommended list + MCP registry search → servers.json specs
   lib/cloud.ts         # delegate a thread to a cloud agent (tasks + SSE)
+  lib/machine.ts       # this Mac as the user's machine in a workspace
   lib/cloudFiles.ts    # workspace files (/v1/files) for "cloud" plugins
   lib/cloudPaths.ts    # pure path checks + one-level views of the flat file list
   lib/utils.ts         # cn()
   styles.css           # Orca-derived Tailwind v4 theme tokens (light/dark)
 src-tauri/             # Rust core: OAuth loopback, runners (persistent CLI
-                       # processes), local MCP runtime,
+                       # processes), threads database (threads_db.rs), local
+                       # MCP runtime,
                        # vault (keychain) + secrets MCP server, data MCP
                        # server (data_mcp.rs: local + cloud data sources),
                        # AgentArea MCP proxy (secrets_mcp.rs), plugin

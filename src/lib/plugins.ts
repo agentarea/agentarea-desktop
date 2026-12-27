@@ -475,6 +475,10 @@ export async function runBridgeMethod(pluginId: string, method: string, params: 
         throw new Error('threads.send needs { threadId, text }');
       }
       if (!store.sessions.some((s) => s.id === threadId)) throw new Error('No such thread');
+      // Full access was granted to what the user writes, not to an app's text.
+      if (store.sessions.some((s) => s.id === threadId && s.runner !== 'cloud' && s.access === 'full')) {
+        throw new Error('This thread has full access: only the user can write to it');
+      }
       // `send` silently drops a message while a turn runs; say so instead.
       if (store.running[threadId]) throw new Error('The thread is busy');
       // Not awaited: a cloud turn resolves only when the agent finishes, and

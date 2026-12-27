@@ -29,6 +29,9 @@ import {
   deleteClient,
   addClientMember,
   removeClientMember,
+  listServerTasks,
+  listTaskEvents,
+  type ServerTask,
 } from './lib/api';
 import { randomToken, challengeFromVerifier, buildAuthorizeUrl } from './lib/pkce';
 import {
@@ -42,9 +45,11 @@ import {
   type Decision,
   type LocalRunner,
 } from './lib/local';
-import { runCloud } from './lib/cloud';
+import { historyMessages, READY_FOR_NEXT, runCloud, stopCloud } from './lib/cloud';
 import { loadCodexModels, type ModelOption } from './lib/models';
-import type { CatalogItem, Message, Runner, Session } from './data';
+import { agentHere, folderKey, startMachines, stopMachines, type Place } from './lib/machine';
+import { flushThreads, onThreadsSaved, openThreads, saveThreads } from './lib/threads';
+import type { Access, CatalogItem, Message, Runner, Session } from './data';
 
 
 /** An ID token's payload, decoded but not verified: it came straight from the token endpoint over TLS. */
@@ -83,6 +88,12 @@ export type AuthStatus = 'unauthenticated' | 'authenticating' | 'authenticated';
 export type ConnectionStatus = 'offline' | 'connecting' | 'connected';
 export type MemberKind = 'mcp' | 'skill';
 
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  files: string[];
+}
+
 interface AppState {
   // UI
   settings: { theme: Theme };
@@ -108,6 +119,8 @@ interface AppState {
   skills: CatalogItem[];
   agents: CatalogItem[];
   connect: () => Promise<void>;
+  /** pick up workspaces and tasks that appeared elsewhere (focus, poll) */
+  refresh: () => Promise<void>;
 
   // Workspaces (orgs), switched like Slack; each keeps its own threads
   workspaces: Workspace[];
@@ -119,6 +132,8 @@ interface AppState {
 
   // Inbox: cloud tasks needing attention (local ones are derived from threads)
   cloudInbox: CloudInboxItem[];
+  /** workspace `cloudInbox` was last loaded for; null until the first load */
+  cloudInboxOf: string | null;
   loadInbox: () => Promise<void>;
   resolveCloud: (item: CloudInboxItem, approved: boolean) => Promise<void>;
   /** open a thread linked to a cloud task, to follow up on it */
@@ -128,6 +143,12 @@ interface AppState {
 
   // Sessions
   sessions: Session[];
+  /** the saved threads can't be read, or changes to them can't be saved */
+  threadsError: string | null;
+  /** read them again, or try the failed save again */
+  retryThreads: () => Promise<void>;
+  /** false until the workspace's saved threads are in `sessions` */
+  threadsLoaded: boolean;
   selectedId: string | null;
   running: Record<string, boolean>;
   /** local threads: the reply being streamed, before it lands as a message */
@@ -141,9 +162,12 @@ interface AppState {
   /** open a new thread; an untouched one is reused unless listed in `exclude` */
   newSession: (exclude?: string[]) => Promise<void>;
   setRunner: (sessionId: string, runner: Runner, agent?: CatalogItem) => void;
+  /** run the thread as AgentArea tasks done by a CLI on this Mac (lib/machine.ts) */
+  setMachineRunner: (sessionId: string, cli: 'claude' | 'codex') => void;
   /** model / effort for the next turns of a local thread; null = default */
   setModel: (sessionId: string, model: string | null) => void;
   setEffort: (sessionId: string, effort: string | null) => void;
+  setAccess: (sessionId: string, access: Access) => void;
   /** open a folder picker; null clears back to the thread's own folder */
   pickFolder: (sessionId: string, clear?: boolean) => Promise<void>;
   /** set the folder directly (e.g. from recent folders); null = thread's own */
@@ -156,7 +180,25 @@ interface AppState {
   referenceFiles: (sessionId: string, paths: string[]) => void;
   deleteSession: (id: string) => Promise<void>;
   toggleMember: (sessionId: string, kind: MemberKind, id: string) => Promise<void>;
+  /** read the workspace's connectors again, after one was added */
+  reloadConnectors: () => Promise<void>;
+  /** save pasted images in the thread's own folder and attach them */
+  pasteImages: (sessionId: string, images: File[]) => Promise<void>;
+  /** send now, or after the running turn */
   send: (sessionId: string, text: string) => Promise<void>;
+  /** messages waiting for the running turn */
+  queued: Record<string, QueuedMessage[]>;
+  /** queues that wait for the user, after a stop, an error or a question */
+  held: Record<string, boolean>;
+  sendQueued: (sessionId: string) => Promise<void>;
+  removeQueued: (sessionId: string, id: string) => void;
+}
+
+/** Where this Mac can be the user's machine: a workspace of the server they are signed in to. */
+export function machinePlace(st: Pick<AppState, 'connection' | 'auth' | 'workspaces' | 'workspaceId'>): Place | null {
+  const w = st.workspaces.find((x) => x.id === st.workspaceId);
+  if (st.connection !== 'connected' || !st.auth.user || !w) return null;
+  return { api: config.apiBaseUrl, workspaceId: w.id, slug: w.slug, account: st.auth.user.email };
 }
 
 // Threads reference clients in one workspace of one deployment, so each keeps its own.
@@ -174,45 +216,72 @@ const sessionsKey = () => `aa.sessions:${config.apiBaseUrl}:${activeWorkspace ??
 /** saved split layouts (src/lib/groups.ts) belong to the same workspace as the threads in them */
 export const groupsKey = () => `aa.groups:${config.apiBaseUrl}:${activeWorkspace ?? 'default'}`;
 
-function loadSessions(): Session[] {
+// Tasks whose thread the user deleted: the server list must not bring them back.
+const hiddenTasksKey = () => `aa.hiddenTasks:${config.apiBaseUrl}:${activeWorkspace ?? 'default'}`;
+function hiddenTasks(): Set<string> {
   try {
-    // Threads saved before workspaces existed move into the first workspace opened.
-    let stored = localStorage.getItem(sessionsKey());
-    if (stored === null && activeWorkspace && localStorage.getItem(legacySessionsKey()) !== null) {
-      stored = localStorage.getItem(legacySessionsKey());
-      localStorage.setItem(sessionsKey(), stored ?? '[]');
-      localStorage.removeItem(legacySessionsKey());
-    }
-    const raw: Partial<Session>[] = JSON.parse(stored ?? '[]');
-    // Fill fields added after a session was saved.
-    return raw.map(
-      (s) =>
-        ({
-          runner: 'claude',
-          agent: null,
-          resumeId: null,
-          cwd: null,
-          attachments: [],
-          model: null,
-          effort: null,
-          readCount: s.messages?.length ?? 0,
-          ...s,
-        }) as Session,
-    );
+    return new Set(JSON.parse(localStorage.getItem(hiddenTasksKey()) ?? '[]') as string[]);
   } catch {
-    return [];
+    return new Set();
   }
 }
-
-function saveSessions(sessions: Session[]) {
+function hideTask(taskId: string) {
   try {
-    localStorage.setItem(sessionsKey(), JSON.stringify(sessions));
+    localStorage.setItem(hiddenTasksKey(), JSON.stringify([...hiddenTasks(), taskId]));
   } catch {
     /* best-effort */
   }
 }
 
+/** The subject (user id) of a JWT access token; null for an opaque one. */
+function tokenSubject(token: string | null): string | null {
+  try {
+    const part = token?.split('.')[1];
+    if (!part) return null;
+    const json = atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='));
+    return (JSON.parse(json) as { sub?: string }).sub ?? null;
+  } catch {
+    return null;
+  }
+}
+
 const newId = () => crypto.randomUUID();
+
+/** Pasted images being saved, per thread. */
+const pastes = new Map<string, Promise<void>>();
+
+function base64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function importedThread(task: ServerTask): Session {
+  return {
+    id: newId(),
+    runner: 'cloud',
+    agent: { id: task.agentId, name: task.agentName ?? 'Agent' },
+    title: task.description.slice(0, 60) || 'Cloud task',
+    createdAt: task.createdAt,
+    clientId: null,
+    mcpEndpointUrl: null,
+    mcpIds: [],
+    skillIds: [],
+    messages: [{ id: newId(), role: 'user', text: task.description }],
+    // Follow-ups go to this task as queue_message (see lib/cloud.ts).
+    resumeId: task.id,
+    cwd: null,
+    attachments: [],
+    model: null,
+    effort: null,
+    access: 'auto',
+    readCount: 1,
+    imported: true,
+  };
+}
 
 const queues = new Map<string, Promise<void>>();
 function serial(key: string, job: () => Promise<void>): Promise<void> {
@@ -233,15 +302,168 @@ export const useAppStore = create<AppState>((set, get) => {
   const patch = (id: string, fn: (s: Session) => Partial<Session>) => {
     const sessions = get().sessions.map((s) => (s.id === id ? { ...s, ...fn(s) } : s));
     set({ sessions });
-    saveSessions(sessions);
+    saveThreads(sessions);
   };
   const append = (id: string, msgs: Omit<Message, 'id'>[]) =>
     patch(id, (s) => ({ messages: [...s.messages, ...msgs.map((m) => ({ ...m, id: newId() }))] }));
-  const setRunning = (id: string, on: boolean) =>
+  const setRunning = (id: string, on: boolean) => {
     set((st) => ({ running: { ...st.running, [id]: on } }));
+    if (!on) void flushThreads();
+  };
+
+  // The current workspace's threads are being read from disk. Threads made
+  // meanwhile (or while they couldn't be read) are kept and saved with them.
+  const readThreads = async () => {
+    const key = sessionsKey();
+    try {
+      const stored = await openThreads(key, activeWorkspace ? legacySessionsKey() : null);
+      if (key !== sessionsKey()) return;
+      const ids = new Set(stored.map((s) => s.id));
+      const tasks = new Set(stored.flatMap((s) => (s.runner === 'cloud' && s.resumeId ? [s.resumeId] : [])));
+      const made = get().sessions.filter((s) => !ids.has(s.id) && !(s.runner === 'cloud' && s.resumeId && tasks.has(s.resumeId)));
+      const sessions = [...made, ...stored];
+      set({ sessions, threadsError: null, threadsLoaded: true });
+      if (made.length) saveThreads(sessions);
+    } catch (e) {
+      if (key === sessionsKey())
+        set({ threadsError: `Your saved threads couldn't be opened, and nothing was changed in them. New threads aren't saved until this is fixed. ${e}` });
+    }
+  };
+  let reading: Promise<void> = Promise.resolve().then(readThreads);
+  /** Resolves once the current workspace's threads are read, or failed to. */
+  const threadsRead = async () => {
+    let seen;
+    do await (seen = reading);
+    while (seen !== reading);
+  };
+  /** The workspace changed: its threads replace the ones shown. */
+  const switchThreads = () => {
+    // Taken at once: from here on, nothing may be saved to the workspace left behind.
+    set({ sessions: [], selectedId: null, threadsError: null, threadsLoaded: false });
+    return (reading = readThreads());
+  };
+  onThreadsSaved((error) => {
+    const threadsError = error && `Changes to your threads aren't being saved: ${error}`;
+    if (get().threadsLoaded && threadsError !== get().threadsError) set({ threadsError });
+  });
+
+  /** What a thread on this Mac needs before its task: the agent, and its folder's key. The path itself is never sent. */
+  const prepareMachine = async (session: Session, files: string[]) => {
+    if (files.length) throw new Error("Files can't be attached to a thread that runs through AgentArea");
+    const place = machinePlace(get());
+    if (!place) throw new Error('Connect to AgentArea first');
+    const { cli, folder } = session.machine!;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const path = session.cwd ?? (await invoke<string>('session_dir', { sessionId: session.id }));
+    const key = await folderKey(place, path, folder);
+    const agent = await agentHere(place, cli);
+    if (get().workspaceId !== place.workspaceId || config.apiBaseUrl !== place.api)
+      throw new Error('Switched to another workspace before the task was created');
+    // Another agent (the Mac was removed and set up again) doesn't have the old task.
+    const taskId = session.agent && session.agent.id !== agent.id ? null : session.resumeId;
+    patch(session.id, () => ({ agent, resumeId: taskId, machine: { cli, folder: key } }));
+    const parameters: Record<string, string> = { machine_folder: key };
+    if (session.model) parameters.model = session.model;
+    if (session.effort) parameters.reasoning_effort = session.effort;
+    return { agentId: agent.id, taskId, parameters };
+  };
+
+  const runTurn = async (sessionId: string, { text, files }: QueuedMessage) => {
+    const session = get().sessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    const prompt = files.length ? `${text}\n\nAttached files:\n${files.map((f) => `- ${f}`).join('\n')}` : text;
+    append(sessionId, [{ role: 'user', text: prompt }]);
+    if (!session.messages.some((m) => m.role === 'user'))
+      patch(sessionId, () => ({ title: text.slice(0, 60) }));
+    setRunning(sessionId, true);
+    try {
+      if (session.runner === 'cloud') {
+        const to = session.machine
+          ? await prepareMachine(session, files)
+          : session.agent && { agentId: session.agent.id, taskId: session.resumeId };
+        if (!to) throw new Error('Pick a cloud agent first');
+        const ended = await runCloud({
+          ...to,
+          prompt,
+          onTaskId: (taskId) => patch(sessionId, () => ({ resumeId: taskId })),
+          onMessages: (msgs) => append(sessionId, msgs),
+        });
+        if (!ended || !READY_FOR_NEXT.has(ended)) hold(sessionId);
+        setRunning(sessionId, false);
+        void drain(sessionId);
+      } else {
+        // Local turns end on the `agent-turn-end` event.
+        await runLocal({
+          runner: session.runner as LocalRunner,
+          sessionId,
+          prompt,
+          resumeId: session.resumeId,
+          mcpUrl: session.mcpEndpointUrl,
+          token: await freshAccessToken(),
+          cwd: session.cwd,
+          model: session.model,
+          effort: session.effort,
+          access: session.access,
+          // Cloud data sources: the agent reads workspace files as this user,
+          // under /v1/workspaces/{slug}/ (the API selects the workspace by path).
+          workspace: get().workspaces.find((w) => w.id === get().workspaceId)?.slug ?? null,
+          workspaceName: get().workspaces.find((w) => w.id === get().workspaceId)?.name ?? null,
+          apiBase: config.apiBaseUrl,
+          toolsKey: [...session.mcpIds, ...session.skillIds].sort().join(','),
+        });
+      }
+    } catch (e) {
+      append(sessionId, [{ role: 'error', text: String(e) }]);
+      hold(sessionId);
+      setRunning(sessionId, false);
+    }
+  };
+  /** What is queued waits for the user: the turn ended in a way that may change what they want. */
+  const hold = (id: string) => {
+    if (get().queued[id]?.length) set((st) => ({ held: { ...st.held, [id]: true } }));
+  };
+  const drain = async (id: string) => {
+    const next = get().queued[id]?.[0];
+    if (!next || get().held[id] || get().running[id]) return;
+    get().removeQueued(id, next.id);
+    await runTurn(id, next);
+  };
+
+  // The user's own tasks started outside the desktop (web, API) show up as
+  // threads next to its own; other people's tasks stay in the web app.
+  const syncServerTasks = async () => {
+    const workspace = activeWorkspace;
+    const me = tokenSubject(await freshAccessToken());
+    if (!me) return;
+    // Without the saved threads every task would look new.
+    await threadsRead();
+    if (!get().threadsLoaded) return;
+    const all = await listServerTasks();
+    if (workspace !== activeWorkspace) return;
+    const tasks = all.filter((t) => t.createdBy === me);
+    const others = new Set(all.filter((t) => t.createdBy !== me).map((t) => t.id));
+    const kept = get().sessions.filter((s) => !(s.imported && s.resumeId && others.has(s.resumeId)));
+    const known = new Set(kept.flatMap((s) => (s.runner === 'cloud' && s.resumeId ? [s.resumeId] : [])));
+    const hidden = hiddenTasks();
+    const fresh = tasks.filter((t) => !known.has(t.id) && !hidden.has(t.id)).map(importedThread);
+    if (!fresh.length && kept.length === get().sessions.length) return;
+    const sessions = [...kept, ...fresh].sort((a, b) => b.createdAt - a.createdAt);
+    const gone = get().sessions.filter((s) => !kept.includes(s)).map((s) => s.id);
+    set({ sessions });
+    saveThreads(sessions, gone);
+  };
+
+  // An imported thread is read from its task's log each time it is opened.
+  const loadHistory = async (sessionId: string) => {
+    const session = get().sessions.find((s) => s.id === sessionId);
+    if (!session?.imported || !session.agent || !session.resumeId || get().running[sessionId]) return;
+    const messages = historyMessages(await listTaskEvents(session.agent.id, session.resumeId));
+    if (!messages.length || get().running[sessionId]) return;
+    patch(sessionId, () => ({ messages: messages.map((m) => ({ ...m, id: newId() })) }));
+  };
 
   // One global listener pair; events carry the session id. Dropped on hot reload
-  // so the old store doesn't keep writing stale sessions to localStorage.
+  // so the old store doesn't keep writing stale sessions.
   const setDraft = (id: string, fn: (d: string) => string) =>
     set((st) => ({ drafts: { ...st.drafts, [id]: fn(st.drafts[id] ?? '') } }));
   const dropApproval = (sessionId: string, id: string) =>
@@ -277,12 +499,21 @@ export const useAppStore = create<AppState>((set, get) => {
       if (draft) append(session_id, [{ role: 'assistant', text: draft }]);
       setDraft(session_id, () => '');
       set((st) => ({ approvals: { ...st.approvals, [session_id]: [] } }));
-      setRunning(session_id, false);
+      // Before `running` clears: how the turn ended is the thread's last message by then (see notify.ts).
       if (error) append(session_id, [{ role: 'error', text: error }]);
       else if (interrupted) append(session_id, [{ role: 'note', text: 'Stopped' }]);
+      if (error || interrupted) hold(session_id);
+      setRunning(session_id, false);
+      void drain(session_id);
     },
   }).catch(() => undefined); // not running inside Tauri (plain `vite`)
-  import.meta.hot?.dispose(() => void unlisten.then((off) => off?.()));
+  // Closing waits for the last changes, but not for long.
+  const unlistenClose = import('@tauri-apps/api/window')
+    .then(({ getCurrentWindow }) =>
+      getCurrentWindow().onCloseRequested(() => Promise.race([flushThreads(), new Promise<void>((r) => setTimeout(r, 2000))])),
+    )
+    .catch(() => undefined);
+  import.meta.hot?.dispose(() => void Promise.all([unlisten, unlistenClose]).then((offs) => offs.forEach((off) => off?.())));
 
   // Sign back in from the keychain on start (and after switching environment):
   // a refresh token outlives restarts, so the user isn't asked to log in again.
@@ -307,12 +538,13 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ auth: { status: 'authenticated', user: { email: saved.email, name: saved.name }, error: null } });
     void get().connect();
   };
-  onSessionExpired(() =>
+  onSessionExpired(() => {
+    void stopMachines();
     set({
       auth: { status: 'unauthenticated', user: null, error: 'Your session expired — sign in again.' },
       connection: 'offline',
-    }),
-  );
+    });
+  });
   queueMicrotask(() => void restore());
   setWorkspaceRef(activeWorkspace);
   void loadCodexModels().then((codexModels) => set({ codexModels }));
@@ -325,6 +557,7 @@ export const useAppStore = create<AppState>((set, get) => {
     env: currentEnv(),
     setEnv: (apiBaseUrl) => {
       if (get().auth.status === 'authenticating') return;
+      void stopMachines();
       saveEnv(apiBaseUrl);
       dropSession();
       activeWorkspace = savedWorkspace();
@@ -338,9 +571,8 @@ export const useAppStore = create<AppState>((set, get) => {
         mcps: [],
         skills: [],
         agents: [],
-        sessions: loadSessions(),
-        selectedId: null,
       });
+      void switchThreads();
       // Each environment keeps its own sign-in; pick it up if there is one.
       void restore();
     },
@@ -434,6 +666,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     logout: () => {
       setWithoutSignIn(false);
+      void stopMachines();
       void clearSession();
       set({
         auth: { status: 'unauthenticated', user: null, error: null },
@@ -469,7 +702,9 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ workspaces, workspaceId: keep?.id ?? null });
         const [mcps, skills, agents] = await Promise.all([listMcpInstances(), listSkills(), listAgents()]);
         set({ connection: 'connected', connectionError: null, mcps, skills, agents });
+        void startMachines(workspaces.flatMap((w) => machinePlace({ ...get(), workspaceId: w.id }) ?? []));
         void get().loadInbox();
+        void syncServerTasks().catch((e) => console.warn('loading workspace tasks failed:', e));
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
         console.warn('connect failed:', why);
@@ -477,9 +712,25 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    refresh: async () => {
+      if (get().connection !== 'connected') return;
+      try {
+        const workspaces = await listWorkspaces();
+        set({ workspaces });
+        if (!workspaces.some((w) => w.id === activeWorkspace)) {
+          await get().setWorkspace(workspaces[0]?.id ?? '');
+          return;
+        }
+        await syncServerTasks();
+      } catch (e) {
+        console.warn('refresh failed:', e);
+      }
+    },
+
     workspaces: [],
     workspaceId: activeWorkspace,
     setWorkspace: async (id) => {
+      const from = sessionsKey();
       activeWorkspace = id || null;
       setWorkspaceRef(activeWorkspace);
       try {
@@ -487,12 +738,14 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         /* best-effort */
       }
-      set({ workspaceId: activeWorkspace, sessions: loadSessions(), selectedId: null });
+      set({ workspaceId: activeWorkspace, selectedId: null });
+      if (from !== sessionsKey()) await switchThreads();
       if (get().connection !== 'connected') return;
       try {
         const [mcps, skills, agents] = await Promise.all([listMcpInstances(), listSkills(), listAgents()]);
         set({ mcps, skills, agents, cloudInbox: [] });
         void get().loadInbox();
+        void syncServerTasks().catch((e) => console.warn('loading workspace tasks failed:', e));
       } catch {
         set({ connection: 'offline' });
       }
@@ -501,10 +754,13 @@ export const useAppStore = create<AppState>((set, get) => {
     codexModels: [],
 
     cloudInbox: [],
+    cloudInboxOf: null,
     loadInbox: async () => {
       if (get().connection !== 'connected') return set({ cloudInbox: [] });
       try {
-        set({ cloudInbox: await listInbox() });
+        const of = activeWorkspace;
+        const cloudInbox = await listInbox();
+        if (of === activeWorkspace) set({ cloudInbox, cloudInboxOf: of });
       } catch {
         /* keep the last list; the next poll retries */
       }
@@ -515,7 +771,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
     openCloudTask: (item) => {
       const existing = get().sessions.find((s) => s.runner === 'cloud' && s.resumeId === item.taskId);
-      if (existing) return set({ selectedId: existing.id });
+      if (existing) return get().select(existing.id);
       const session: Session = {
         id: newId(),
         runner: 'cloud',
@@ -533,18 +789,24 @@ export const useAppStore = create<AppState>((set, get) => {
         attachments: [],
         model: null,
         effort: null,
+        access: 'auto',
         readCount: 1,
+        imported: true,
       };
       const sessions = [session, ...get().sessions];
       set({ sessions, selectedId: session.id });
-      saveSessions(sessions);
+      saveThreads(sessions);
+      void loadHistory(session.id).catch((e) => console.warn('loading the task history failed:', e));
     },
     markRead: (sessionId) => {
       const s = get().sessions.find((x) => x.id === sessionId);
       if (s && s.readCount !== s.messages.length) patch(sessionId, (x) => ({ readCount: x.messages.length }));
     },
 
-    sessions: loadSessions(),
+    sessions: [],
+    threadsError: null,
+    threadsLoaded: false,
+    retryThreads: () => (get().threadsLoaded ? flushThreads() : (reading = readThreads())),
     selectedId: null,
     running: {},
     drafts: {},
@@ -559,17 +821,26 @@ export const useAppStore = create<AppState>((set, get) => {
     },
     stop: async (sessionId) => {
       try {
-        await stopLocal(sessionId);
+        const s = get().sessions.find((x) => x.id === sessionId);
+        if (s?.runner !== 'cloud') await stopLocal(sessionId);
+        else if (s.agent && s.resumeId) await stopCloud(s.agent.id, s.resumeId);
       } catch (e) {
         append(sessionId, [{ role: 'error', text: String(e) }]);
       }
     },
-    select: (id) => set({ selectedId: id }),
+    select: (id) => {
+      set({ selectedId: id });
+      if (id) void loadHistory(id).catch((e) => console.warn('loading the task history failed:', e));
+    },
 
     newSession: async (exclude = []) => {
       // An untouched thread is reused instead of piling up empty ones (but not
       // one already open in another pane).
-      const blank = get().sessions.find((s) => s.messages.length === 0 && !s.clientId && !exclude.includes(s.id));
+      await threadsRead();
+      // Full access was given to that thread, not to the next new one.
+      const blank = get().sessions.find(
+        (s) => s.messages.length === 0 && !s.clientId && s.access !== 'full' && !exclude.includes(s.id),
+      );
       if (blank) return set({ selectedId: blank.id });
       const session: Session = {
         id: newId(),
@@ -587,22 +858,33 @@ export const useAppStore = create<AppState>((set, get) => {
         attachments: [],
         model: null,
         effort: null,
+        access: 'auto',
         readCount: 0,
       };
       const sessions = [session, ...get().sessions];
       set({ sessions, selectedId: session.id });
-      saveSessions(sessions);
+      saveThreads(sessions);
     },
 
     setRunner: (sessionId, runner, agent) =>
       patch(sessionId, (s) =>
-        s.messages.some((m) => m.role === 'user') ? {} : { runner, agent: runner === 'cloud' ? (agent ?? null) : null },
+        s.messages.some((m) => m.role === 'user')
+          ? {}
+          : { runner, agent: runner === 'cloud' ? (agent ?? null) : null, machine: undefined },
+      ),
+    // AgentArea's approvals decide here, not the thread's access mode, and files stay on this Mac.
+    setMachineRunner: (sessionId, cli) =>
+      patch(sessionId, (s) =>
+        s.messages.some((m) => m.role === 'user')
+          ? {}
+          : { runner: 'cloud', agent: null, machine: { cli, folder: null }, access: 'auto', attachments: [], model: null, effort: null },
       ),
 
     // Both CLIs accept a different model/effort when resuming, so these stay
     // changeable for the whole thread.
     setModel: (sessionId, model) => patch(sessionId, () => ({ model, effort: null })),
     setEffort: (sessionId, effort) => patch(sessionId, () => ({ effort })),
+    setAccess: (sessionId, access) => patch(sessionId, () => ({ access })),
 
     pickFolder: async (sessionId, clear) => {
       if (clear) return get().setFolder(sessionId, null);
@@ -663,9 +945,16 @@ export const useAppStore = create<AppState>((set, get) => {
       const session = get().sessions.find((s) => s.id === id);
       const sessions = get().sessions.filter((s) => s.id !== id);
       set((st) => ({ sessions, selectedId: st.selectedId === id ? null : st.selectedId }));
-      saveSessions(sessions);
+      saveThreads(sessions, [id]);
+      if (session?.runner === 'cloud' && session.resumeId) hideTask(session.resumeId);
       if (session && session.runner !== 'cloud') void closeLocal(id).catch(() => {});
       if (session?.clientId) await deleteClient(session.clientId).catch(() => {});
+    },
+
+    reloadConnectors: async () => {
+      const of = activeWorkspace;
+      const mcps = await listMcpInstances();
+      if (of === activeWorkspace) set({ mcps });
     },
 
     toggleMember: async (sessionId, kind, id) => {
@@ -675,7 +964,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const had = session[key].includes(id);
       const flip = (ids: string[], on: boolean) => (on ? [...ids.filter((x) => x !== id), id] : ids.filter((x) => x !== id));
       patch(sessionId, (s) => ({ [key]: flip(s[key], !had) }));
-      const member = kind === 'mcp' ? 'mcp-instances' : 'skills';
+      const member = kind === 'mcp' ? 'connections' : 'skills';
       // Server calls for one session run one at a time and read the client id
       // fresh, so quick clicks can't create two clients or reorder add/remove.
       return serial(sessionId, async () => {
@@ -699,51 +988,47 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
-    send: async (sessionId, text) => {
-      const session = get().sessions.find((s) => s.id === sessionId);
-      if (!session || get().running[sessionId]) return;
-      const files = session.attachments;
-      const prompt = files.length ? `${text}\n\nAttached files:\n${files.map((f) => `- ${f}`).join('\n')}` : text;
-      append(sessionId, [{ role: 'user', text: prompt }]);
-      if (files.length) patch(sessionId, () => ({ attachments: [] }));
-      if (!session.messages.some((m) => m.role === 'user'))
-        patch(sessionId, () => ({ title: text.slice(0, 60) }));
-      setRunning(sessionId, true);
-      try {
-        if (session.runner === 'cloud') {
-          if (!session.agent) throw new Error('Pick a cloud agent first');
-          await runCloud({
-            agentId: session.agent.id,
-            taskId: session.resumeId,
-            prompt,
-            onTaskId: (taskId) => patch(sessionId, () => ({ resumeId: taskId })),
-            onMessages: (msgs) => append(sessionId, msgs),
-          });
-          setRunning(sessionId, false);
-        } else {
-          // Local turns end on the `agent-turn-end` event.
-          await runLocal({
-            runner: session.runner as LocalRunner,
-            sessionId,
-            prompt,
-            resumeId: session.resumeId,
-            mcpUrl: session.mcpEndpointUrl,
-            token: await freshAccessToken(),
-            cwd: session.cwd,
-            model: session.model,
-            effort: session.effort,
-            // Cloud data sources: the agent reads workspace files as this user,
-            // under /v1/workspaces/{slug}/ (the API selects the workspace by path).
-            workspace: get().workspaces.find((w) => w.id === get().workspaceId)?.slug ?? null,
-            workspaceName: get().workspaces.find((w) => w.id === get().workspaceId)?.name ?? null,
-            apiBase: config.apiBaseUrl,
-            toolsKey: [...session.mcpIds, ...session.skillIds].sort().join(','),
-          });
+    pasteImages: (sessionId, images) => {
+      const save = async () => {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const paths: string[] = [];
+          for (const image of images)
+            paths.push(await invoke<string>('save_pasted_image', { sessionId, mime: image.type, data: await base64(image) }));
+          get().referenceFiles(sessionId, paths);
+        } catch (e) {
+          append(sessionId, [{ role: 'error', text: `Couldn't attach the pasted image: ${e}` }]);
         }
-      } catch (e) {
-        setRunning(sessionId, false);
-        append(sessionId, [{ role: 'error', text: String(e) }]);
-      }
+      };
+      const done = (pastes.get(sessionId) ?? Promise.resolve()).then(save);
+      pastes.set(sessionId, done);
+      return done;
+    },
+
+    queued: {},
+    held: {},
+    removeQueued: (sessionId, id) =>
+      set((st) => {
+        const left = (st.queued[sessionId] ?? []).filter((q) => q.id !== id);
+        return {
+          queued: { ...st.queued, [sessionId]: left },
+          held: { ...st.held, [sessionId]: left.length > 0 && !!st.held[sessionId] },
+        };
+      }),
+    send: async (sessionId, text) => {
+      // An image still being saved belongs to this message.
+      await pastes.get(sessionId);
+      const session = get().sessions.find((s) => s.id === sessionId);
+      if (!session) return;
+      const message = { id: newId(), text, files: session.attachments };
+      if (message.files.length) patch(sessionId, () => ({ attachments: [] }));
+      // With a held queue this goes out alone: it may well be a correction.
+      if (!get().running[sessionId]) return runTurn(sessionId, message);
+      set((st) => ({ queued: { ...st.queued, [sessionId]: [...(st.queued[sessionId] ?? []), message] } }));
+    },
+    sendQueued: async (sessionId) => {
+      set((st) => ({ held: { ...st.held, [sessionId]: false } }));
+      await drain(sessionId);
     },
   };
 });

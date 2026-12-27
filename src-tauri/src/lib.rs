@@ -8,11 +8,15 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+mod capabilities;
 mod data_mcp;
 mod keychain;
 mod local_mcp;
+mod machine;
 mod mcp_sandbox;
 mod plugin_exec;
+mod tools_off;
+mod usage;
 mod plugin_backends;
 mod plugin_trust;
 mod plugins;
@@ -20,6 +24,7 @@ mod runners;
 mod secrets;
 mod secrets_mcp;
 pub mod state_db;
+mod threads_db;
 mod vault;
 mod web;
 
@@ -217,6 +222,20 @@ async fn codex_models(app: AppHandle) -> Vec<CodexModel> {
     .unwrap_or_default()
 }
 
+/// The user's Codex (ChatGPT) subscription windows, from the private CODEX_HOME.
+#[tauri::command]
+async fn codex_limits(app: AppHandle) -> usage::Limits {
+    let data_dir = app.path().app_data_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(home) = data_dir.as_deref().and_then(|d| codex_home(d).ok()) else {
+            return usage::Limits { state: "error", plan: None, windows: Vec::new(), message: Some("no app data folder".into()) };
+        };
+        usage::codex_limits_blocking(&cli_bin("codex"), &home)
+    })
+    .await
+    .unwrap_or_else(|e| usage::Limits { state: "error", plan: None, windows: Vec::new(), message: Some(e.to_string()) })
+}
+
 fn cached_codex_models(data_dir: Option<&std::path::Path>) -> Vec<CodexModel> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let candidates = [data_dir.map(|d| d.join("codex-home/models_cache.json")), Some(home.join(".codex/models_cache.json"))];
@@ -269,6 +288,10 @@ struct TurnArgs {
     workspace_name: Option<String>,
     api_base: Option<String>,
     tools_key: Option<String>,
+    /// what the user switched off for this thread (tools_off.rs)
+    tools_off: tools_off::ToolsOff,
+    /// what the agent may do without asking, already capped
+    access: runners::Access,
 }
 
 /// Run one turn of a thread through its local agent CLI — `claude` or `codex` —
@@ -286,7 +309,8 @@ struct TurnArgs {
 /// for claude it is our session id (the first start passes it as
 /// `--session-id`), for codex the thread id it reported. A running process is
 /// reused while what it was started with (runner, folder, MCP set, data
-/// sources, vault, Claude's model) stays the same; otherwise it is restarted.
+/// sources, vault, access mode, Claude's model) stays the same; otherwise it is
+/// restarted.
 ///
 /// Vault secrets: known values are swapped for `[secret:NAME]` in the prompt
 /// before the CLI gets it and in every line it prints, and when the vault has
@@ -322,6 +346,8 @@ async fn run_agent(
     workspace_name: Option<String>,
     api_base: Option<String>,
     tools_key: Option<String>,
+    tools_off: Option<tools_off::ToolsOff>,
+    access: String,
 ) -> Result<(), String> {
     let args = TurnArgs {
         runner,
@@ -337,6 +363,8 @@ async fn run_agent(
         workspace_name,
         api_base,
         tools_key,
+        tools_off: tools_off.unwrap_or_default(),
+        access: runners::cap_access(runners::Access::parse(&access)?),
     };
     tauri::async_runtime::spawn_blocking(move || start_turn(&app, args))
         .await
@@ -364,6 +392,7 @@ fn start_turn(app: &AppHandle, a: TurnArgs) -> Result<(), String> {
     if let Some(id) = &a.resume_id {
         check_id(id)?;
     }
+    a.tools_off.check()?;
     let kind = match a.runner.as_str() {
         "claude" => runners::Kind::Claude,
         "codex" => runners::Kind::Codex,
@@ -418,6 +447,8 @@ fn start_turn(app: &AppHandle, a: TurnArgs) -> Result<(), String> {
     let signature = {
         let mut h = DefaultHasher::new();
         (&a.runner, &cwd, &a.mcp_url, &a.tools_key, &a.api_base, &a.workspace, signed_in, &extra_dirs).hash(&mut h);
+        a.tools_off.hash(&mut h);
+        a.access.hash(&mut h);
         serde_json::to_string(&sources).unwrap_or_default().hash(&mut h);
         secrets.iter().for_each(|(m, v)| (&m.name, v).hash(&mut h));
         server.is_some().hash(&mut h);
@@ -438,22 +469,32 @@ fn start_turn(app: &AppHandle, a: TurnArgs) -> Result<(), String> {
                 cwd: cwd.clone(),
                 model: a.model.clone(),
             });
-            runners.spawn(kind, session_id, signature, cmd, &cwd, redactor.clone(), guards, codex)?
+            runners.spawn(kind, a.access, session_id, signature, cmd, &cwd, redactor.clone(), guards, codex)?
         }
     };
 
     // Hints about the vault and data sources go with a process's first turn.
     let mut prompt = if secrets.is_empty() { a.prompt.clone() } else { redactor.redact(&a.prompt) };
     if runners.is_fresh(&proc) {
-        if !secrets.is_empty() {
+        if !secrets.is_empty() && !a.tools_off.server_off("agentarea_secrets") {
             let names: Vec<String> = secrets.iter().map(|(m, _)| m.name.clone()).collect();
             prompt = format!("{prompt}\n\n{}", vault::agent_hint(&names, server.is_some()));
         }
-        if server.is_some() {
+        if server.is_some() && !a.tools_off.server_off("agentarea_data") {
             prompt = format!("{prompt}\n\n{}", data_mcp::agent_hint(&sources));
         }
     }
     runners.turn(&proc, &prompt, a.model.as_deref(), a.effort.as_deref())
+}
+
+/// Claude's `--settings`: the access mode's sandbox and rules, and the skills
+/// the user switched off.
+fn claude_settings(access: runners::Access, off: &tools_off::ToolsOff) -> serde_json::Value {
+    let mut v = access.claude_settings();
+    if let Some(skills) = off.claude_skill_overrides() {
+        v["skillOverrides"] = skills;
+    }
+    v
 }
 
 /// The CLI command for a thread's process, and what must live as long as it
@@ -478,15 +519,23 @@ fn agent_command(
         token,
         workspace: a.workspace.clone(),
     });
-    let secrets_turn = if secrets.is_empty() { None } else { server.as_ref().map(|s| (s.url(), s.issue_token(session_id))) };
+    // Servers the app adds that the user switched off for this thread aren't added.
+    let off = &a.tools_off;
+    let secrets_turn = if secrets.is_empty() || off.server_off("agentarea_secrets") {
+        None
+    } else {
+        server.as_ref().map(|s| (s.url(), s.issue_token(session_id)))
+    };
     let data_turn = server
         .as_ref()
+        .filter(|_| !off.server_off("agentarea_data"))
         .map(|s| (s.data_url(), s.issue_data_token(data_mcp::DataTurn::new(session_id, sources.to_vec(), cloud, redactor.clone()))));
     // Plugin backends: (server name, gateway URL, token) each; the token pins
     // the placement for this process and redacts results like agentarea_data.
     let plugin_turns: Vec<(String, String, secrets_mcp::PluginToken)> = match server {
         Some(s) => backends
             .iter()
+            .filter(|id| !off.server_off(&format!("plugin_{id}")))
             .filter_map(|id| Some((format!("plugin_{id}"), s.plugin_url(id), s.issue_agent_plugin_token(id, redactor.clone())?)))
             .collect(),
         None => Vec::new(),
@@ -494,7 +543,7 @@ fn agent_command(
     // The AgentArea client endpoint: through the local proxy (live token) when
     // it runs, else directly with the token this turn got.
     let agentarea: Option<(String, Option<String>)> = match (a.mcp_url.clone(), a.token.clone()) {
-        (Some(url), Some(token)) => Some(match (server, &a.api_base) {
+        (Some(url), Some(token)) if !off.server_off("agentarea") => Some(match (server, &a.api_base) {
             (Some(s), Some(base)) => {
                 let route = s.register_proxy(&url, base, &token);
                 let local = route.url.clone();
@@ -515,13 +564,15 @@ fn agent_command(
                 .args(["--permission-prompt-tool", "stdio"])
                 // Isolated from the user's own setup: no user MCP servers or settings.
                 .args(["--strict-mcp-config", "--setting-sources", "project"])
-                // Like Codex's "Auto": reads run anywhere, edits in the thread's
-                // folder are accepted, and Bash runs without asking inside the OS
-                // sandbox (writes confined to the folder). Leaving the sandbox,
-                // edits elsewhere and web access ask the user.
-                .args(["--permission-mode", "acceptEdits"])
-                .args(["--settings", r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#])
+                .args(a.access.claude_args())
+                .arg("--settings")
+                .arg(claude_settings(a.access, off).to_string())
                 .args(["--allowedTools", "Read", "Glob", "Grep"]);
+            // Tools the user switched off: a denied tool isn't offered to the model.
+            let denied = off.claude_denied();
+            if !denied.is_empty() {
+                cmd.arg("--disallowedTools").args(&denied);
+            }
             match &a.resume_id {
                 Some(id) => cmd.args(["--resume", id]),
                 None => cmd.args(["--session-id", session_id]),
@@ -589,8 +640,23 @@ fn agent_command(
             cmd.env("CODEX_HOME", &home)
                 .arg("app-server")
                 .args(["--disable", "apps", "--disable", "plugins", "--disable", "hooks"])
-                // May write inside the thread's folder only.
-                .args(["-c", "sandbox_mode=\"workspace-write\""]);
+                .arg("-c")
+                .arg(format!("sandbox_mode=\"{}\"", a.access.codex_policy().1));
+            // Skills and tools the user switched off. The app's own servers are
+            // simply not added above; others only if the private config has them.
+            let app_servers: Vec<String> = ["agentarea", "agentarea_data", "agentarea_secrets"]
+                .iter()
+                .map(|s| s.to_string())
+                .chain(plugin_turns.iter().map(|(name, _, _)| name.clone()))
+                .collect();
+            let configured = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+            let present = |s: &str| match s {
+                "agentarea" => agentarea.is_some(),
+                "agentarea_data" => data_turn.is_some(),
+                "agentarea_secrets" => secrets_turn.is_some(),
+                _ => app_servers.iter().any(|n| n == s) || configured.contains(&format!("[mcp_servers.{s}]")),
+            };
+            cmd.args(off.codex_args(present, |s| app_servers.iter().any(|n| n == s)));
             if let Some((url, bearer)) = &agentarea {
                 cmd.arg("-c")
                     .arg(format!("mcp_servers.agentarea.url={}", serde_json::json!(url)))
@@ -729,6 +795,30 @@ fn import_files(paths: Vec<String>, dest: String) -> Result<Vec<String>, String>
         .collect()
 }
 
+/// Save an image pasted into the composer in the thread's own folder, even when
+/// it works in a picked one: a paste must not add files to the user's project.
+#[tauri::command]
+fn save_pasted_image(session_id: String, mime: String, data: String) -> Result<String, String> {
+    use base64::Engine;
+    check_id(&session_id)?;
+    let ext = image_ext(&mime).ok_or_else(|| format!("unsupported image type: {mime}"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
+    let name = format!("pasted-{}.{ext}", uuid::Uuid::new_v4().simple());
+    let path = default_session_dir(&session_id)?.join(name);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+fn image_ext(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
 fn copy_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
@@ -751,6 +841,8 @@ fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> 
 }
 
 const CHECK_FOR_UPDATES: &str = "check-for-updates";
+#[cfg(target_os = "macos")]
+const QUIT: &str = "quit";
 
 /// Tauri's default menu plus "Check for Updates…": under About in the app menu
 /// on macOS, in Help elsewhere. The webview runs the check (see lib/updates.ts).
@@ -764,6 +856,13 @@ fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let (submenu, position) = (menu.get(tauri::menu::HELP_SUBMENU_ID).and_then(|i| i.as_submenu().cloned()), 0);
     if let Some(submenu) = submenu {
         submenu.insert(&item, position)?;
+        // The stock Quit ends the process without closing the window, and closing
+        // is when the UI saves what it still holds (src/lib/threads.ts).
+        #[cfg(target_os = "macos")]
+        if let Some(stock) = submenu.items()?.last() {
+            submenu.remove(stock)?;
+            submenu.append(&MenuItem::with_id(app, QUIT, "Quit AgentArea Desktop", true, Some("Cmd+Q"))?)?;
+        }
     }
     Ok(menu)
 }
@@ -776,7 +875,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(local_mcp::LocalMcp::default())
+        .manage(threads_db::Threads::default())
         // The vault's MCP server lives as long as the app; without it agents
         // just don't get secret tools.
         .setup(|app| {
@@ -785,9 +886,20 @@ pub fn run() {
                 if event.id() == CHECK_FOR_UPDATES {
                     let _ = app.emit(CHECK_FOR_UPDATES, ());
                 }
+                #[cfg(target_os = "macos")]
+                if event.id() == QUIT {
+                    app.webview_windows().values().for_each(|w| drop(w.close()));
+                    // A window that doesn't answer must not keep the app open.
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        app.exit(0);
+                    });
+                }
             });
             let handle = app.handle().clone();
             app.manage(runners::Runners::new(Arc::new(move |session_id, event| emit_agent(&handle, session_id, event))));
+            app.manage(machine::Machines::emitting(app.handle().clone()));
             // Approved plugin backends run from read-only copies in the app's own data.
             if let Ok(dir) = app.path().app_data_dir() {
                 let root = dir.join("plugin-snapshots");
@@ -822,13 +934,17 @@ pub fn run() {
             session_dir,
             data_sources,
             import_files,
+            save_pasted_image,
             codex_models,
+            codex_limits,
+            usage::claude_limits,
             plugins::list_plugins,
             plugins::set_plugin_enabled,
             plugins::plugin_set_root,
             plugins::plugin_set_cloud_root,
             plugins::plugin_fs_list,
             plugins::plugin_fs_read,
+            capabilities::runner_capabilities,
             plugin_exec::plugin_exec_start,
             plugin_exec::plugin_exec_status,
             plugins::plugin_set_placement,
@@ -839,13 +955,23 @@ pub fn run() {
             plugin_backends::plugin_backend_tools,
             plugin_backends::plugin_backend_call,
             state_db::state_call,
+            threads_db::threads_load,
+            threads_db::threads_import,
+            threads_db::threads_save,
+            threads_db::threads_search,
             local_mcp::local_mcp_list,
             local_mcp::local_mcp_install,
             local_mcp::local_mcp_uninstall,
             local_mcp::local_mcp_start,
             local_mcp::local_mcp_stop,
             local_mcp::local_mcp_request,
-            local_mcp::http_get_json
+            local_mcp::http_get_json,
+            machine::machine_status,
+            machine::machine_start,
+            machine::machine_stop,
+            machine::machine_stop_all,
+            machine::machine_forget,
+            machine::machine_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -855,6 +981,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 app.state::<local_mcp::LocalMcp>().stop_all();
                 app.state::<runners::Runners>().stop_all();
+                app.state::<machine::Machines>().stop_all();
                 plugin_backends::global().stop_all();
             }
         });
@@ -889,6 +1016,8 @@ mod tests {
             workspace_name: None,
             api_base: None,
             tools_key: None,
+            tools_off: Default::default(),
+            access: runners::Access::Auto,
         }
     }
 
@@ -899,7 +1028,81 @@ mod tests {
             cwd: cwd.to_path_buf(),
             model: a.model.clone(),
         });
-        r.spawn(kind, &a.session_id, 1, cmd, cwd, vault::Redactor::default(), guards, codex).unwrap()
+        r.spawn(kind, a.access, &a.session_id, 1, cmd, cwd, vault::Redactor::default(), guards, codex).unwrap()
+    }
+
+    /// Each access mode reaches the CLIs as their own flags; Auto is what every
+    /// thread ran with before there was a choice.
+    #[test]
+    fn access_modes_become_flags() {
+        use runners::Access;
+        let data_dir = temp("access");
+        let session = uuid::Uuid::new_v4().to_string();
+        let argv = |kind: Kind, access: Access| {
+            let mut a = args(if kind == Kind::Claude { "claude" } else { "codex" }, &session, "haiku", None);
+            a.access = access;
+            let (cmd, _g) = agent_command(kind, &a, &data_dir, &None, &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let has = |v: &[String], pair: [&str; 2]| v.windows(2).any(|w| w == pair);
+        let settings = |v: &[String]| -> serde_json::Value { serde_json::from_str(&v[v.iter().position(|x| x == "--settings").unwrap() + 1]).unwrap() };
+        const SKIP: &str = "--dangerously-skip-permissions";
+
+        let v = argv(Kind::Claude, Access::Auto);
+        assert!(has(&v, ["--permission-mode", "acceptEdits"]) && !v.contains(&SKIP.to_string()));
+        assert_eq!(settings(&v), serde_json::json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } }));
+        let v = argv(Kind::Claude, Access::Ask);
+        assert!(has(&v, ["--permission-mode", "default"]) && !v.contains(&SKIP.to_string()));
+        assert_eq!(settings(&v)["sandbox"], serde_json::json!({ "enabled": true, "autoAllowBashIfSandboxed": false }));
+        assert!(["Bash", "Edit", "Write"].iter().all(|t| settings(&v)["permissions"]["ask"].as_array().unwrap().iter().any(|x| x == t)));
+        let v = argv(Kind::Claude, Access::Full);
+        assert!(v.contains(&SKIP.to_string()) && !v.contains(&"--permission-mode".to_string()));
+        assert_eq!(settings(&v), serde_json::json!({ "sandbox": { "enabled": false } }));
+
+        for (access, sandbox) in [(Access::Ask, "workspace-write"), (Access::Auto, "workspace-write"), (Access::Full, "danger-full-access")] {
+            assert!(has(&argv(Kind::Codex, access), ["-c", &format!("sandbox_mode=\"{sandbox}\"")]));
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// What the user switched off reaches the CLI as flags; an app server that is
+    /// off isn't added at all. Nothing off adds nothing.
+    #[test]
+    fn switched_off_tools_become_flags() {
+        let data_dir = temp("tools-off");
+        let backends = Arc::new(plugin_backends::Backends::new(data_dir.clone(), Box::new(Vec::new)));
+        let server = secrets_mcp::SecretsMcp::start_with(vault::Vault::at(data_dir.join("vault"), "AgentArea Desktop Secrets (test)"), backends).unwrap();
+        let argv = |cmd: &Command| cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let session = uuid::Uuid::new_v4().to_string();
+
+        let plain = args("claude", &session, "haiku", None);
+        let (cmd, _g) = agent_command(Kind::Claude, &plain, &data_dir, &Some(server.clone()), &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+        let v = argv(&cmd);
+        assert!(!v.contains(&"--disallowedTools".to_string()));
+        assert!(!v.iter().any(|a| a.contains("skillOverrides")));
+
+        let mut a = args("claude", &session, "haiku", None);
+        a.tools_off = serde_json::from_value(serde_json::json!({
+            "skills": ["pdf"], "tools": ["WebFetch"], "servers": ["agentarea_data"], "mcp": { "agentarea": ["github__create_issue"] }
+        }))
+        .unwrap();
+        let (cmd, guards) = agent_command(Kind::Claude, &a, &data_dir, &Some(server.clone()), &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+        let v = argv(&cmd);
+        let settings = &v[v.iter().position(|x| x == "--settings").unwrap() + 1];
+        assert!(settings.contains(r#""skillOverrides":{"pdf":"off"}"#), "{settings}");
+        let deny = v.iter().position(|x| x == "--disallowedTools").unwrap();
+        assert_eq!(&v[deny + 1..deny + 4], ["WebFetch", "mcp__agentarea_data", "mcp__agentarea__github__create_issue"]);
+        // agentarea_data was the only server: no MCP config at all now
+        assert!(guards.files.is_empty() && !v.contains(&"--mcp-config".to_string()));
+
+        let mut c = args("codex", &session, "gpt-5", None);
+        c.tools_off = a.tools_off.clone();
+        let (cmd, _g) = agent_command(Kind::Codex, &c, &data_dir, &Some(server), &[], &vault::Redactor::default(), &[], &[], &[]).unwrap();
+        let v = argv(&cmd);
+        assert!(v.contains(&r#"skills.config=[{name="pdf",enabled=false}]"#.to_string()));
+        assert!(!v.iter().any(|x| x.starts_with("mcp_servers.agentarea_data.")));
+        // agentarea isn't configured in this run (no endpoint), so no half server for it
+        assert!(!v.iter().any(|x| x.starts_with("mcp_servers.agentarea.")));
     }
 
     /// Each available plugin backend becomes `plugin_<id>` at its gateway URL,

@@ -8,6 +8,9 @@
 
 export type Runner = 'claude' | 'codex' | 'cloud';
 
+/** What a local agent may do without asking (runners.rs `Access`). */
+export type Access = 'ask' | 'auto' | 'full';
+
 /** An MCP server instance or a skill from the workspace catalog. */
 export interface CatalogItem {
   id: string;
@@ -38,6 +41,12 @@ export interface Session {
   id: string;
   /** fixed once the first message is sent */
   runner: Runner;
+  /** cloud runner: the tasks are done on this Mac, by one of its own CLIs (lib/machine.ts) */
+  machine?: {
+    cli: 'claude' | 'codex';
+    /** what AgentArea knows the thread's folder by; null until the first task */
+    folder: string | null;
+  };
   /** cloud runner: the AgentArea agent */
   agent: CatalogItem | null;
   title: string;
@@ -58,6 +67,13 @@ export interface Session {
   model: string | null;
   /** local runners: reasoning effort; null = the model's default */
   effort: string | null;
+  /** local runners: takes effect with the next turn */
+  access: Access;
   /** how many messages the user has seen; newer agent replies make it "needs you" */
   readCount: number;
+  /** a cloud task started elsewhere (web, trigger, API): its messages are read from the task's log */
+  imported?: boolean;
 }
+
+/** The agent works away from this Mac: no folder, model or files of its own here. */
+export const isRemote = (s: Session) => s.runner === 'cloud' && !s.machine;

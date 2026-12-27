@@ -245,7 +245,7 @@ pub struct Grant {
     pub instances: Vec<String>,
 }
 
-/// One MCP instance of the active workspace (`GET /v1/workspaces/{slug}/mcp-server-instances/`).
+/// One MCP instance of the active workspace (`GET /v1/workspaces/{slug}/connections/?kind=mcp`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Instance {
     pub id: String,
