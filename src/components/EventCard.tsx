@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/button';
 import { StatusIndicator } from '@/components/ui/status-indicator';
 import { fullTime, hostName, isSent, kindName, readCard, safeLink, type EventCard, type Fact } from '@/lib/eventCard';
 import { cn } from '@/lib/utils';
-import { bodyOf, isDenied, knownEvent, useEventStream, type Placed } from '@/lib/eventStream';
+import { bodyOf, knownEvent, useEventStream, type Placed } from '@/lib/eventStream';
+import { isDenied } from '@/lib/failing';
 
 /** Opened by a click in the system's browser; `title` says where it really leads. */
 function Out({ url, children }: { url: URL; children: ReactNode }) {
