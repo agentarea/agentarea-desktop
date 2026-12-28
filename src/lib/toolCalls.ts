@@ -459,16 +459,46 @@ export interface ToolCall {
   arg: ToolArg | null;
 }
 
-/** AgentArea's `call_tool` runs another tool: that one is meant. */
-function meant(m: Message): { tool: string; text: string } {
-  const tool = m.tool ?? 'tool';
-  if (tool !== 'call_tool') return { tool, text: m.text };
-  const args = record(parse(m.text));
-  return typeof args?.tool_name === 'string' && args.tool_name ? { tool: args.tool_name, text: JSON.stringify(args.arguments ?? {}) } : { tool, text: m.text };
+interface Meant {
+  tool: string;
+  text: string;
+  server?: string;
+  serverId?: string;
 }
 
-export const callName = (m: Message, connections?: Connections): ToolName =>
-  toolName(meant(m).tool, { server: m.server?.name, serverId: m.server?.id, connections });
+const UUID = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i;
+/** Its answer begins with the connection's name; the call itself has only the id. */
+const ANSWERED_BY = /^\s*\{"connector":\s*("(?:[^"\\]|\\.)*")/;
+
+/** AgentArea's `call_tool`, `tools_call` and `tools_call_read` run another tool: that one is meant. */
+function meant(m: Message): Meant {
+  const tool = m.tool ?? 'tool';
+  const as: Meant = { tool, text: m.text, server: m.server?.name, serverId: m.server?.id };
+  if (tool === 'call_tool') {
+    const args = record(parse(m.text));
+    return typeof args?.tool_name === 'string' && args.tool_name ? { ...as, tool: args.tool_name, text: JSON.stringify(args.arguments ?? {}) } : as;
+  }
+  if (!/(?:^|__|\.)tools_call(?:_read)?$/.test(tool)) return as;
+  const from = parts(tool, [])?.server;
+  // Someone else's tool may have that name too.
+  if (from && !OUR_SERVER.test(slug(from))) return as;
+  const args = record(parse(m.text));
+  if (typeof args?.tool !== 'string' || !args.tool || typeof args.connector !== 'string' || !args.connector) return as;
+  const answered = ANSWERED_BY.exec(m.result ?? '');
+  const byId = UUID.test(args.connector);
+  const name = answered ? parse(answered[1]) : byId ? undefined : args.connector;
+  return {
+    tool: args.tool,
+    text: JSON.stringify(args.arguments ?? {}),
+    server: typeof name === 'string' ? name : undefined,
+    serverId: byId ? args.connector : undefined,
+  };
+}
+
+export function callName(m: Message, connections?: Connections): ToolName {
+  const { tool, server, serverId } = meant(m);
+  return toolName(tool, { server, serverId, connections });
+}
 
 const args = new WeakMap<Message, ToolArg | null>();
 /** Read from what may be a long text: only for calls on screen. */
